@@ -11,6 +11,7 @@ import (
  "os/signal"
  "strconv"
  "strings"
+ "sync"
  "sync/atomic"
  "syscall"
  "time"
@@ -35,9 +36,53 @@ type application struct {
  inFlightGauge prometheus.Gauge
  requests *prometheus.CounterVec
  latency *prometheus.HistogramVec
+ cacheBreaker *circuitBreaker
 }
 type jobRequest struct { Type string `json:"type"`; Payload json.RawMessage `json:"payload"` }
 type apiError struct { Error string `json:"error"` }
+
+const statsCacheKey = "stats:jobs:count"
+const statsCacheTTL = 15 * time.Second
+
+type circuitBreaker struct {
+ mu sync.Mutex
+ threshold int
+ resetTimeout time.Duration
+ failures int
+ openedAt time.Time
+ probeInFlight bool
+}
+
+func newCircuitBreaker(threshold int, resetTimeout time.Duration) *circuitBreaker {
+ if threshold < 1 { threshold = 1 }
+ if resetTimeout <= 0 { resetTimeout = time.Second }
+ return &circuitBreaker{threshold: threshold, resetTimeout: resetTimeout}
+}
+
+func (b *circuitBreaker) Allow() bool {
+ b.mu.Lock()
+ defer b.mu.Unlock()
+ if b.openedAt.IsZero() { return true }
+ if time.Since(b.openedAt) < b.resetTimeout || b.probeInFlight { return false }
+ b.probeInFlight = true
+ return true
+}
+
+func (b *circuitBreaker) Success() {
+ b.mu.Lock()
+ b.failures = 0
+ b.openedAt = time.Time{}
+ b.probeInFlight = false
+ b.mu.Unlock()
+}
+
+func (b *circuitBreaker) Failure() {
+ b.mu.Lock()
+ defer b.mu.Unlock()
+ b.probeInFlight = false
+ b.failures++
+ if b.failures >= b.threshold { b.openedAt = time.Now() }
+}
 
 func env(key, fallback string) string { if v:=os.Getenv(key); v!="" { return v }; return fallback }
 func loadConfig() config {
@@ -49,7 +94,7 @@ func newApplication(c config) (*application,error) {
  db,err:=pgxpool.New(ctx,c.databaseURL); if err!=nil { return nil,fmt.Errorf("postgres config: %w",err) }
  if err=db.Ping(ctx); err!=nil { db.Close(); return nil,fmt.Errorf("postgres ping: %w",err) }
  opt,err:=redis.ParseURL(c.redisURL); if err!=nil { db.Close(); return nil,err }
- cache:=redis.NewClient(opt); if err=cache.Ping(ctx).Err(); err!=nil { db.Close(); cache.Close(); return nil,fmt.Errorf("redis ping: %w",err) }
+ cache:=redis.NewClient(opt); cacheCtx,cancelCache:=context.WithTimeout(ctx,time.Second); if err=cache.Ping(cacheCtx).Err(); err!=nil { log.Printf("redis cache unavailable at startup; database fallback active: %v",err) }; cancelCache()
  broker,err:=amqp.Dial(c.amqpURL); if err!=nil { db.Close(); cache.Close(); return nil,fmt.Errorf("rabbitmq dial: %w",err) }
  ch,err:=broker.Channel(); if err!=nil { broker.Close(); db.Close(); cache.Close(); return nil,err }
  _,err=ch.QueueDeclare(c.queue,true,false,false,false,amqp.Table{"x-queue-type":"quorum"}); ch.Close()
@@ -58,7 +103,7 @@ func newApplication(c config) (*application,error) {
  lat:=prometheus.NewHistogramVec(prometheus.HistogramOpts{Name:"http_request_duration_seconds",Help:"HTTP request latency."},[]string{"method","route"})
  inFlightGauge:=prometheus.NewGauge(prometheus.GaugeOpts{Name:"requests_in_flight",Help:"Requests currently being processed."})
  prometheus.MustRegister(req,lat,inFlightGauge)
- return &application{cfg:c,db:db,cache:cache,broker:broker,limiter:make(chan struct{},c.maxConcurrent),rateLimiter:rate.NewLimiter(1000,2000),requests:req,latency:lat,inFlightGauge:inFlightGauge},nil
+ return &application{cfg:c,db:db,cache:cache,broker:broker,limiter:make(chan struct{},c.maxConcurrent),rateLimiter:rate.NewLimiter(1000,2000),requests:req,latency:lat,inFlightGauge:inFlightGauge,cacheBreaker:newCircuitBreaker(5,10*time.Second)},nil
 }
 func (a *application) close(){ _=a.broker.Close(); _=a.cache.Close(); a.db.Close() }
 func writeJSON(w http.ResponseWriter,status int,v any){ w.Header().Set("Content-Type","application/json"); w.WriteHeader(status); _=json.NewEncoder(w).Encode(v) }
@@ -74,7 +119,6 @@ func (a *application) routes() http.Handler {
 func (a *application) ready(w http.ResponseWriter,r *http.Request){
  ctx,cancel:=context.WithTimeout(r.Context(),1500*time.Millisecond); defer cancel()
  if err:=a.db.Ping(ctx); err!=nil { writeJSON(w,503,apiError{"database unavailable"}); return }
- if err:=a.cache.Ping(ctx).Err(); err!=nil { writeJSON(w,503,apiError{"cache unavailable"}); return }
  if a.broker.IsClosed(){ writeJSON(w,503,apiError{"message broker unavailable"}); return }
  writeJSON(w,200,map[string]string{"status":"ready"})
 }
@@ -93,10 +137,44 @@ func (a *application) submitJob(w http.ResponseWriter,r *http.Request){
  select { case c:=<-confirms: if !c.Ack { writeJSON(w,503,apiError{"broker rejected job"}); return }; case <-ctx.Done(): writeJSON(w,503,apiError{"queue confirmation timed out"}); return }
  writeJSON(w,202,map[string]string{"status":"accepted"})
 }
+func (a *application) cachedJobCount(ctx context.Context) (int64, bool) {
+ if !a.cacheBreaker.Allow() { return 0, false }
+ count, err := a.cache.Get(ctx, statsCacheKey).Int64()
+ if err == nil { a.cacheBreaker.Success(); return count, true }
+ if err == redis.Nil { a.cacheBreaker.Success(); return 0, false }
+ a.cacheBreaker.Failure()
+ return 0, false
+}
+
+func (a *application) cacheJobCount(ctx context.Context, count int64) {
+ if !a.cacheBreaker.Allow() { return }
+ if err := a.cache.Set(ctx, statsCacheKey, count, statsCacheTTL).Err(); err != nil {
+  a.cacheBreaker.Failure()
+  log.Printf("cache job count: %v", err)
+  return
+ }
+ a.cacheBreaker.Success()
+}
+
+func (a *application) invalidateJobCountCache(ctx context.Context) {
+ if !a.cacheBreaker.Allow() { return }
+ if err := a.cache.Del(ctx, statsCacheKey).Err(); err != nil {
+  a.cacheBreaker.Failure()
+  log.Printf("invalidate job count cache: %v", err)
+  return
+ }
+ a.cacheBreaker.Success()
+}
+
 func (a *application) stats(w http.ResponseWriter,r *http.Request){
  ctx,cancel:=context.WithTimeout(r.Context(),time.Second); defer cancel()
+ if count, ok := a.cachedJobCount(ctx); ok {
+  writeJSON(w,200,map[string]int64{"jobs_recorded":count,"requests_in_flight":a.inFlight.Load()})
+  return
+ }
  var count int64
  if err:=a.db.QueryRow(ctx,"SELECT count(*) FROM jobs").Scan(&count); err!=nil { writeJSON(w,503,apiError{"statistics unavailable"}); return }
+ a.cacheJobCount(ctx,count)
  writeJSON(w,200,map[string]int64{"jobs_recorded":count,"requests_in_flight":a.inFlight.Load()})
 }
 func (a *application) middleware(next http.Handler) http.Handler {
@@ -140,6 +218,7 @@ func (a *application) worker(ctx context.Context){
    if json.Unmarshal(d.Body,&item)!=nil { _=d.Nack(false,false); continue }
    _,err=a.db.Exec(ctx,"INSERT INTO jobs (job_type,payload,status) VALUES ($1,$2,'processed')",item.Type,item.Payload)
    if err!=nil { log.Printf("persist job: %v",err); _=d.Nack(false,true); continue }
+   a.invalidateJobCountCache(ctx)
    _=d.Ack(false)
   }
   _=ch.Close()
