@@ -1,67 +1,63 @@
 # System Architecture and Failure Model
 
-## Request path
+## Request and event path
 
-```mermaid
-flowchart LR
-  C[Client] --> API[Go HTTP API]
-  API --> RL[Token bucket + concurrency gate]
-  RL -->|202 Accepted| MQ[(RabbitMQ quorum queue)]
-  MQ --> W[Background worker]
-  W --> DB[(PostgreSQL JSONB)]
-  API --> R[(Redis readiness dependency)]
-  API --> P[Prometheus metrics]
-```
+    Client -> TLS ALB -> Go HTTP API -> PostgreSQL transaction (outbox + idempotency key)
+                                             |
+                                             v
+                                  Outbox dispatcher -> RabbitMQ quorum queue
+                                                            |
+                                          retry queue <-----+----> dead-letter queue
+                                                            |
+                                                            v
+                                      Worker -> PostgreSQL jobs + job_events partitions
 
-The API acknowledges a job only after RabbitMQ confirms durable publication. A worker consumes with manual acknowledgements and acknowledges only after the PostgreSQL insert succeeds. Database errors cause a requeue. Invalid messages are rejected without requeue.
+HTTP server spans and W3C trace context are propagated through the outbox payload and AMQP headers to the worker. OTLP HTTP exports traces to the Collector and Tempo. Prometheus exposes bounded-cardinality HTTP metrics; the Terraform ALB blocks public `/metrics` access.
 
-## Capacity controls
+## Consistency and idempotency
 
-- The HTTP process has a bounded in-flight request semaphore.
-- A token bucket caps each process at an initial 1,000 requests/second with a burst of 2,000. This is per replica, not a cluster-wide quota.
-- RabbitMQ consumers prefetch at most 32 unacknowledged deliveries per worker.
-- HTTP read, write, idle and header timeouts bound connection occupancy.
-- Kubernetes HPA uses CPU and memory targets; it requires metrics-server and meaningful resource requests.
+`POST /v1/jobs` requires an `Idempotency-Key` between 8 and 128 characters. The API fingerprints the request and commits the outbox event and key in one PostgreSQL transaction before returning HTTP 202. Repeating the same key and same request is safe; reusing the key with a different request returns HTTP 409.
 
-These are guardrails, not measured capacity claims. Tune them with load tests against the actual database, broker, node sizes and network.
+The outbox dispatcher selects pending rows with `FOR UPDATE SKIP LOCKED`, publishes persistent messages and waits for publisher confirms. Failed publications remain in the outbox with capped exponential retry scheduling. A crash after broker confirmation but before the database marks the row published can republish the event. The worker's unique idempotency constraint prevents duplicate job rows.
 
-## Delivery and duplicate processing
+The worker commits the job row and partitioned event record in one database transaction, then acknowledges RabbitMQ. A crash after commit but before acknowledgement can cause redelivery; the idempotency constraint makes that redelivery harmless.
 
-RabbitMQ publisher confirms reduce the chance of acknowledging a job that was not durably accepted by the broker. They do not provide end-to-end exactly-once delivery. A worker can commit to PostgreSQL and crash before acknowledging RabbitMQ, causing redelivery and a duplicate row.
+## Queue failure model
 
-Before production, add a client idempotency key with a unique database constraint, and preferably a transactional inbox/outbox pattern. Add a dead-letter exchange and bounded retry policy for poison messages.
+- Main queue: durable RabbitMQ quorum queue.
+- Retry queue: durable quorum queue with a five-second TTL and dead-letter routing back to the main queue.
+- Database processing failures are republished to the retry queue with an incremented `x-retry-count` header. The original message is acknowledged only after the retry publish is confirmed.
+- After five retries, the message is negatively acknowledged without requeue and the main queue dead-letters it to `<queue>.dlq`.
+- Malformed messages are rejected directly to the dead-letter queue.
+- Monitor queue depth, oldest message age, retry volume and DLQ growth. DLQ replay is an operator-controlled action, not automatic.
 
-## Dependency and failure behavior
+The queue topology uses the versioned default name `jobs-v2` to avoid mutating arguments on the earlier `jobs` queue. Existing deployments must drain or migrate old queues deliberately.
 
-The Redis cache breaker opens after five consecutive cache-operation failures, waits ten seconds before a single half-open probe, and closes after a successful probe. Cache operations have a 150 ms timeout so an unavailable cache does not consume the statistics request's full database deadline or stall the worker. While open, statistics reads go directly to PostgreSQL. Cache invalidation is best-effort; the 15-second TTL bounds stale statistics if invalidation cannot run.
+## Capacity and database scale
 
-| Dependency | Current behavior | Production improvement |
-|---|---|---|
-| PostgreSQL | Required at startup; readiness probe pings it; failed job insert is requeued | Managed HA, backups, migration job, connection budget, replicas |
-| Redis | Required at startup and readiness; no cache policy is claimed yet | Add cache-aside only for identified read paths, TTL and invalidation tests |
-| RabbitMQ | Required at startup; durable quorum queue; confirms and manual acks | Multi-node broker, DLX/retry topology, queue-depth alerts, recovery tests |
-| Prometheus | Request count and latency histogram | Add broker/DB saturation, queue age/depth, worker outcomes and SLO alerts |
+- The HTTP process has a bounded in-flight semaphore and a process-local token bucket initially set to 1,000 requests/second with a burst of 2,000. Limits multiply across replicas; this is not a global quota.
+- RabbitMQ consumers prefetch at most 32 unacknowledged messages per worker.
+- Redis cache-aside is used for aggregate job counts with a 15-second TTL, explicit worker invalidation, 150 ms operation deadlines, database fallback and a five-failure open/half-open circuit breaker.
+- `READ_DATABASE_URL` optionally routes aggregate statistics reads to a PostgreSQL replica. Replication lag means this endpoint is eventually consistent when a replica is configured.
+- `job_events` is range-partitioned by `created_at` and has a default partition. Create monthly partitions before the month begins, monitor the default partition, archive/detach old partitions and apply retention. Partition maintenance is not automated.
+- The BRIN index on `jobs.created_at` is useful for large append-oriented tables, but must be benchmarked against the actual data distribution.
 
-A process-local rate limiter multiplies with replica count. For a strict global tenant/user quota, use a shared limiter (for example Redis Lua or an API gateway) and authenticated identity keys.
+## Observability
 
-## Security boundaries
+OpenTelemetry instruments HTTP requests and creates spans for outbox publication and worker processing. W3C `traceparent` and `tracestate` context is carried from the inbound request to the queue consumer. Set `OTEL_EXPORTER_OTLP_ENDPOINT` to an OTLP HTTP collector endpoint; if unset, tracing is disabled.
 
-- The API currently has no user authentication or authorization. Do not expose it publicly as-is.
-- Compose credentials are local demonstration values only.
-- Kubernetes Secrets must be supplied out-of-band; do not commit secret manifests with values.
-- Terraform expects existing private subnets and security groups. The baseline does not yet create VPC, ingress/load balancer, TLS certificates, managed data services or secret stores.
-- Container runs as non-root with a read-only root filesystem in Kubernetes and drops Linux capabilities.
-- Pin action versions to reviewed commit SHAs and scan dependencies/images/IaC before production.
+Prometheus exports request count, latency histograms and in-flight gauge. Grafana provisions a traffic/latency dashboard and Tempo datasource. Add alerts for p95/p99 SLOs, outbox lag, queue age/depth, DLQ count, DB pool saturation and worker failures before production.
 
-## Operational validation
+## AWS deployment boundary
 
-Run unit/static checks and a local dependency stack before load tests:
+Terraform creates a public ALB with HTTPS and HTTP-to-HTTPS redirect, blocks `/metrics` at the ALB, and forwards to ECS Fargate tasks in supplied private subnets. It creates an ALB security group and a narrow ingress rule from the ALB to the first supplied task security group. It expects the VPC, public/private subnets, ACM certificate, task security group and Secrets Manager values to exist already.
 
-```sh
-docker compose up --build
-go test -race ./...
-go vet ./...
-k6 run load/k6.js
-```
+Provision NAT or VPC endpoints for ECR, CloudWatch Logs and Secrets Manager, plus managed PostgreSQL, Redis and RabbitMQ-compatible endpoints. Configure task egress and endpoint security groups. Terraform does not create those data services, the VPC, DNS, secret values or remote state.
 
-Record the deployment shape and dataset with every benchmark: commit/image digest, instance type, region, replica count, database/broker configuration, warm-up period, test duration, p50/p95/p99, request error rate, queue age/depth and database saturation. Never present the k6 scenario's target VU count as achieved throughput.
+Production mode requires a random API token of at least 32 characters. This is a single shared API key, not user authentication or tenant authorization. Do not treat the reference implementation as multi-tenant production-ready.
+
+## Validation and benchmark discipline
+
+CI runs `go mod tidy`, `go mod verify`, gofmt, go vet, race-enabled unit tests, Docker Compose validation, container build and Terraform validation. A manual workflow can run k6 against an explicitly supplied deployed URL and store the summary artifact.
+
+The k6 profile ramps to 500 virtual users. No capacity number is claimed until the test is run against a documented environment. Record commit/image digest, region, instance sizes, replica count, data volume, warm-up, duration, p50/p95/p99, error rate, queue age/depth, outbox lag and database saturation. Do not test an endpoint without permission.
