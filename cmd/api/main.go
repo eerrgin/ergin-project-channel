@@ -98,7 +98,7 @@ func (b *circuitBreaker) Failure() {
 func env(key, fallback string) string { if v:=os.Getenv(key); v!="" { return v }; return fallback }
 func loadConfig() config {
  n,err:=strconv.Atoi(env("MAX_CONCURRENT_REQUESTS","2048")); if err!=nil || n<1 { n=2048 }
- return config{addr:env("HTTP_ADDR",":8080"),databaseURL:env("DATABASE_URL","postgres://app:app@localhost:5432/app?sslmode=disable"),readDatabaseURL:os.Getenv("READ_DATABASE_URL"),redisURL:env("REDIS_URL","redis://localhost:6379/0"),amqpURL:env("AMQP_URL","amqp://app:app@localhost:5672/"),queue:env("QUEUE_NAME","jobs"),maxConcurrent:n}
+ return config{addr:env("HTTP_ADDR",":8080"),databaseURL:env("DATABASE_URL","postgres://app:app@localhost:5432/app?sslmode=disable"),readDatabaseURL:os.Getenv("READ_DATABASE_URL"),redisURL:env("REDIS_URL","redis://localhost:6379/0"),amqpURL:env("AMQP_URL","amqp://app:app@localhost:5672/"),queue:env("QUEUE_NAME","jobs-v2"),maxConcurrent:n}
 }
 func newApplication(c config) (*application,error) {
  ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second); defer cancel()
@@ -163,22 +163,30 @@ func (a *application) dispatchOutbox(ctx context.Context) {
   select { case <-ctx.Done(): return; case <-ticker.C: }
   tx,err:=a.db.Begin(ctx); if err!=nil { log.Printf("outbox begin: %v",err); continue }
   var id int64; var payload []byte
-  err=tx.QueryRow(ctx,"SELECT id,payload FROM outbox WHERE published_at IS NULL AND available_at<=now() ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1").Scan(&id,&payload)
+  err=tx.QueryRow(ctx,"SELECT id,payload FROM outbox WHERE published_at IS NULL AND available_at<=now() ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED").Scan(&id,&payload)
   if errors.Is(err,pgx.ErrNoRows) { _=tx.Rollback(ctx); continue }
   if err!=nil { _=tx.Rollback(ctx); log.Printf("outbox select: %v",err); continue }
   ch,err:=a.broker.Channel()
   if err==nil { err=ch.Confirm(false) }
-  if err==nil {
+  publishErr:=err
+  if publishErr==nil {
    confirms:=ch.NotifyPublish(make(chan amqp.Confirmation,1))
-   err=ch.PublishWithContext(ctx,"",a.cfg.queue,false,false,amqp.Publishing{ContentType:"application/json",DeliveryMode:amqp.Persistent,Timestamp:time.Now().UTC(),Body:payload})
-   if err==nil { select { case c:=<-confirms: if !c.Ack { err=errors.New("broker rejected outbox event") }; case <-ctx.Done(): err=ctx.Err(); case <-time.After(2*time.Second): err=errors.New("publisher confirm timeout") } }
+   publishErr=ch.PublishWithContext(ctx,"",a.cfg.queue,false,false,amqp.Publishing{ContentType:"application/json",DeliveryMode:amqp.Persistent,Timestamp:time.Now().UTC(),Body:payload})
+   if publishErr==nil { select { case c:=<-confirms: if !c.Ack { publishErr=errors.New("broker rejected outbox event") }; case <-ctx.Done(): publishErr=ctx.Err(); case <-time.After(2*time.Second): publishErr=errors.New("publisher confirm timeout") } }
   }
   if ch!=nil { _=ch.Close() }
-  if err==nil { _,err=tx.Exec(ctx,"UPDATE outbox SET published_at=now(),attempts=attempts+1 WHERE id=$1",id) } else { _,_=tx.Exec(ctx,"UPDATE outbox SET attempts=attempts+1,available_at=now()+LEAST(interval '5 minutes', interval '1 second' * power(2,LEAST(attempts,8))) WHERE id=$1",id) }
-  if err!=nil { _=tx.Rollback(ctx); log.Printf("outbox publish/update: %v",err); continue }
-  if err=tx.Commit(ctx); err!=nil { log.Printf("outbox commit: %v",err) }
+  var updateErr error
+  if publishErr==nil {
+   _,updateErr=tx.Exec(ctx,"UPDATE outbox SET published_at=now(),attempts=attempts+1 WHERE id=$1",id)
+  } else {
+   _,updateErr=tx.Exec(ctx,"UPDATE outbox SET attempts=attempts+1,available_at=now()+LEAST(interval '5 minutes', interval '1 second' * power(2,LEAST(attempts,8))) WHERE id=$1",id)
+  }
+  if updateErr!=nil { _=tx.Rollback(ctx); log.Printf("outbox state update: %v",updateErr); continue }
+  if err=tx.Commit(ctx); err!=nil { log.Printf("outbox commit: %v",err); continue }
+  if publishErr!=nil { log.Printf("outbox publish deferred: %v",publishErr) }
  }
 }
+
 func (a *application) cachedJobCount(ctx context.Context) (int64, bool) {
  if !a.cacheBreaker.Allow() { return 0, false }
  cacheCtx, cancel := context.WithTimeout(ctx, cacheOperationTimeout)
