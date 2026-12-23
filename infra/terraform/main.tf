@@ -27,6 +27,18 @@ resource "aws_iam_role_policy_attachment" "execution" {
  role = aws_iam_role.execution.name
  policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
 }
+resource "aws_iam_role_policy" "read_runtime_secrets" {
+ name = "${var.name}-read-runtime-secrets"
+ role = aws_iam_role.execution.id
+ policy = jsonencode({
+  Version = "2012-10-17"
+  Statement = [{
+   Effect = "Allow"
+   Action = ["secretsmanager:GetSecretValue"]
+   Resource = [var.database_url_secret_arn, var.redis_url_secret_arn, var.amqp_url_secret_arn]
+  }]
+ })
+}
 resource "aws_ecs_task_definition" "app" {
  family = var.name
  requires_compatibilities = ["FARGATE"]
@@ -38,6 +50,12 @@ resource "aws_ecs_task_definition" "app" {
   name = "api"
   image = var.container_image
   essential = true
+  environment = [{ name = "HTTP_ADDR", value = ":8080" }]
+  secrets = [
+   { name = "DATABASE_URL", valueFrom = var.database_url_secret_arn },
+   { name = "REDIS_URL", valueFrom = var.redis_url_secret_arn },
+   { name = "AMQP_URL", valueFrom = var.amqp_url_secret_arn }
+  ]
   portMappings = [{ containerPort = 8080, protocol = "tcp" }]
   logConfiguration = {
    logDriver = "awslogs"
