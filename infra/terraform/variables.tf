@@ -20,3 +20,24 @@ variable "task_memory" {
  type = number
  default = 1024
 }
+
+variable "private_subnet_ids" {
+ description = "Existing private subnet IDs for the ECS service"
+ type        = list(string)
+}
+variable "security_group_ids" {
+ description = "Existing security groups allowing the required service traffic"
+ type        = list(string)
+}
+variable "desired_count" {
+ type    = number
+ default = 3
+}
+variable "min_count" {
+ type    = number
+ default = 3
+}
+variable "max_count" {
+ type    = number
+ default = 20
+}
