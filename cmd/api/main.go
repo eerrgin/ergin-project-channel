@@ -43,6 +43,7 @@ type apiError struct { Error string `json:"error"` }
 
 const statsCacheKey = "stats:jobs:count"
 const statsCacheTTL = 15 * time.Second
+const cacheOperationTimeout = 150 * time.Millisecond
 
 type circuitBreaker struct {
  mu sync.Mutex
@@ -139,7 +140,9 @@ func (a *application) submitJob(w http.ResponseWriter,r *http.Request){
 }
 func (a *application) cachedJobCount(ctx context.Context) (int64, bool) {
  if !a.cacheBreaker.Allow() { return 0, false }
- count, err := a.cache.Get(ctx, statsCacheKey).Int64()
+ cacheCtx, cancel := context.WithTimeout(ctx, cacheOperationTimeout)
+ defer cancel()
+ count, err := a.cache.Get(cacheCtx, statsCacheKey).Int64()
  if err == nil { a.cacheBreaker.Success(); return count, true }
  if err == redis.Nil { a.cacheBreaker.Success(); return 0, false }
  a.cacheBreaker.Failure()
@@ -148,7 +151,9 @@ func (a *application) cachedJobCount(ctx context.Context) (int64, bool) {
 
 func (a *application) cacheJobCount(ctx context.Context, count int64) {
  if !a.cacheBreaker.Allow() { return }
- if err := a.cache.Set(ctx, statsCacheKey, count, statsCacheTTL).Err(); err != nil {
+ cacheCtx, cancel := context.WithTimeout(ctx, cacheOperationTimeout)
+ defer cancel()
+ if err := a.cache.Set(cacheCtx, statsCacheKey, count, statsCacheTTL).Err(); err != nil {
   a.cacheBreaker.Failure()
   log.Printf("cache job count: %v", err)
   return
@@ -158,7 +163,9 @@ func (a *application) cacheJobCount(ctx context.Context, count int64) {
 
 func (a *application) invalidateJobCountCache(ctx context.Context) {
  if !a.cacheBreaker.Allow() { return }
- if err := a.cache.Del(ctx, statsCacheKey).Err(); err != nil {
+ cacheCtx, cancel := context.WithTimeout(ctx, cacheOperationTimeout)
+ defer cancel()
+ if err := a.cache.Del(cacheCtx, statsCacheKey).Err(); err != nil {
   a.cacheBreaker.Failure()
   log.Printf("invalidate job count cache: %v", err)
   return
