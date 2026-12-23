@@ -19,6 +19,7 @@ import (
  "github.com/prometheus/client_golang/prometheus"
  "github.com/prometheus/client_golang/prometheus/promhttp"
  "github.com/redis/go-redis/v9"
+ "golang.org/x/time/rate"
  amqp "github.com/rabbitmq/amqp091-go"
 )
 
@@ -29,6 +30,7 @@ type application struct {
  cache *redis.Client
  broker *amqp.Connection
  limiter chan struct{}
+ rateLimiter *rate.Limiter
  inFlight atomic.Int64
  requests *prometheus.CounterVec
  latency *prometheus.HistogramVec
@@ -54,7 +56,7 @@ func newApplication(c config) (*application,error) {
  req:=prometheus.NewCounterVec(prometheus.CounterOpts{Name:"http_requests_total",Help:"Completed HTTP requests."},[]string{"method","route","status"})
  lat:=prometheus.NewHistogramVec(prometheus.HistogramOpts{Name:"http_request_duration_seconds",Help:"HTTP request latency."},[]string{"method","route"})
  prometheus.MustRegister(req,lat)
- return &application{cfg:c,db:db,cache:cache,broker:broker,limiter:make(chan struct{},c.maxConcurrent),requests:req,latency:lat},nil
+ return &application{cfg:c,db:db,cache:cache,broker:broker,limiter:make(chan struct{},c.maxConcurrent),rateLimiter:rate.NewLimiter(1000,2000),requests:req,latency:lat},nil
 }
 func (a *application) close(){ _=a.broker.Close(); _=a.cache.Close(); a.db.Close() }
 func writeJSON(w http.ResponseWriter,status int,v any){ w.Header().Set("Content-Type","application/json"); w.WriteHeader(status); _=json.NewEncoder(w).Encode(v) }
@@ -97,6 +99,7 @@ func (a *application) stats(w http.ResponseWriter,r *http.Request){
 }
 func (a *application) middleware(next http.Handler) http.Handler {
  return http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+  if !a.rateLimiter.Allow() { w.Header().Set("Retry-After","1"); http.Error(w,"rate limit exceeded",http.StatusTooManyRequests); return }
   select { case a.limiter<-struct{}{}: defer func(){<-a.limiter}(); default: http.Error(w,"server busy",503); return }
   a.inFlight.Add(1); defer a.inFlight.Add(-1)
   start:=time.Now(); rw:=&statusWriter{ResponseWriter:w,status:200}; next.ServeHTTP(rw,r)
