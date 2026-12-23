@@ -41,3 +41,19 @@ variable "max_count" {
  type    = number
  default = 20
 }
+
+variable "database_url_secret_arn" {
+ description = "Secrets Manager ARN containing the DATABASE_URL value"
+ type        = string
+ sensitive   = true
+}
+variable "redis_url_secret_arn" {
+ description = "Secrets Manager ARN containing the REDIS_URL value"
+ type        = string
+ sensitive   = true
+}
+variable "amqp_url_secret_arn" {
+ description = "Secrets Manager ARN containing the AMQP_URL value"
+ type        = string
+ sensitive   = true
+}
