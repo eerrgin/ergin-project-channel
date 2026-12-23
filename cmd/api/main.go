@@ -150,7 +150,9 @@ func (a *application) submitJob(w http.ResponseWriter,r *http.Request){
  ctx,cancel:=context.WithTimeout(r.Context(),2*time.Second); defer cancel()
  requestHash:=sha256.Sum256(append([]byte(in.Type+":"),in.Payload...))
  hashText:=hex.EncodeToString(requestHash[:])
- body,err:=json.Marshal(map[string]any{"idempotency_key":key,"type":in.Type,"payload":in.Payload})
+ traceCarrier:=propagation.MapCarrier{}
+ otel.GetTextMapPropagator().Inject(r.Context(),traceCarrier)
+ body,err:=json.Marshal(map[string]any{"idempotency_key":key,"type":in.Type,"payload":in.Payload,"trace_context":map[string]string(traceCarrier)})
  if err!=nil { writeJSON(w,500,apiError{"could not encode job"}); return }
  tx,err:=a.db.Begin(ctx); if err!=nil { writeJSON(w,503,apiError{"job store temporarily unavailable"}); return }; defer tx.Rollback(ctx)
  var outboxID int64
@@ -170,14 +172,20 @@ func (a *application) dispatchOutbox(ctx context.Context) {
   err=tx.QueryRow(ctx,"SELECT id,payload FROM outbox WHERE published_at IS NULL AND available_at<=now() ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED").Scan(&id,&payload)
   if errors.Is(err,pgx.ErrNoRows) { _=tx.Rollback(ctx); continue }
   if err!=nil { _=tx.Rollback(ctx); log.Printf("outbox select: %v",err); continue }
+  var envelope struct { TraceContext map[string]string `json:"trace_context"` }
+  _=json.Unmarshal(payload,&envelope)
+  headers:=amqp.Table{}
+  for k,v:=range envelope.TraceContext { headers[k]=v }
+  publishCtx,publishSpan:=otel.Tracer("ergin-project-channel/outbox").Start(ctx,"outbox.publish")
   ch,err:=a.broker.Channel()
   if err==nil { err=ch.Confirm(false) }
   publishErr:=err
   if publishErr==nil {
    confirms:=ch.NotifyPublish(make(chan amqp.Confirmation,1))
-   publishErr=ch.PublishWithContext(ctx,"",a.cfg.queue,false,false,amqp.Publishing{ContentType:"application/json",DeliveryMode:amqp.Persistent,Timestamp:time.Now().UTC(),Body:payload})
+   publishErr=ch.PublishWithContext(publishCtx,"",a.cfg.queue,false,false,amqp.Publishing{Headers:headers,ContentType:"application/json",DeliveryMode:amqp.Persistent,Timestamp:time.Now().UTC(),Body:payload})
    if publishErr==nil { select { case c:=<-confirms: if !c.Ack { publishErr=errors.New("broker rejected outbox event") }; case <-ctx.Done(): publishErr=ctx.Err(); case <-time.After(2*time.Second): publishErr=errors.New("publisher confirm timeout") } }
   }
+  publishSpan.End()
   if ch!=nil { _=ch.Close() }
   var updateErr error
   if publishErr==nil {
@@ -278,14 +286,19 @@ func (a *application) worker(ctx context.Context){
   for d:=range deliveries {
    var item struct { IdempotencyKey string `json:"idempotency_key"`; Type string `json:"type"`; Payload json.RawMessage `json:"payload"` }
    if json.Unmarshal(d.Body,&item)!=nil { _=d.Nack(false,false); continue }
-   tx,txErr:=a.db.Begin(ctx)
+   carrier:=propagation.MapCarrier{}
+   for k,v:=range d.Headers { if value,ok:=v.(string); ok { carrier[k]=value } }
+   jobCtx:=otel.GetTextMapPropagator().Extract(ctx,carrier)
+   jobCtx,jobSpan:=otel.Tracer("ergin-project-channel/worker").Start(jobCtx,"job.process")
+   tx,txErr:=a.db.Begin(jobCtx)
    if txErr==nil {
     var jobID int64
-    txErr=tx.QueryRow(ctx,"INSERT INTO jobs (idempotency_key,job_type,payload,status) VALUES ($1,$2,$3,'processed') ON CONFLICT (idempotency_key) DO NOTHING RETURNING id",item.IdempotencyKey,item.Type,item.Payload).Scan(&jobID)
-    if errors.Is(txErr,pgx.ErrNoRows) { _=tx.Rollback(ctx); a.invalidateJobCountCache(ctx); _=d.Ack(false); continue }
-    if txErr==nil { _,txErr=tx.Exec(ctx,"INSERT INTO job_events (job_id,job_type,payload) VALUES ($1,$2,$3)",jobID,item.Type,item.Payload) }
-    if txErr==nil { txErr=tx.Commit(ctx) } else { _=tx.Rollback(ctx) }
+    txErr=tx.QueryRow(jobCtx,"INSERT INTO jobs (idempotency_key,job_type,payload,status) VALUES ($1,$2,$3,'processed') ON CONFLICT (idempotency_key) DO NOTHING RETURNING id",item.IdempotencyKey,item.Type,item.Payload).Scan(&jobID)
+    if errors.Is(txErr,pgx.ErrNoRows) { _=tx.Rollback(jobCtx); jobSpan.End(); a.invalidateJobCountCache(ctx); _=d.Ack(false); continue }
+    if txErr==nil { _,txErr=tx.Exec(jobCtx,"INSERT INTO job_events (job_id,job_type,payload) VALUES ($1,$2,$3)",jobID,item.Type,item.Payload) }
+    if txErr==nil { txErr=tx.Commit(jobCtx) } else { _=tx.Rollback(jobCtx) }
    }
+   jobSpan.End()
    err=txErr
    if err!=nil {
     log.Printf("persist job: %v",err)
