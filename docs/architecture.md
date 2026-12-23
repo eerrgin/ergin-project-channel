@@ -33,7 +33,7 @@ Before production, add a client idempotency key with a unique database constrain
 
 ## Dependency and failure behavior
 
-The Redis cache breaker opens after five consecutive cache-operation failures, waits ten seconds before a single half-open probe, and closes after a successful probe. While open, statistics reads go directly to PostgreSQL. Cache invalidation is best-effort; the 15-second TTL bounds stale statistics if invalidation cannot run.
+The Redis cache breaker opens after five consecutive cache-operation failures, waits ten seconds before a single half-open probe, and closes after a successful probe. Cache operations have a 150 ms timeout so an unavailable cache does not consume the statistics request's full database deadline or stall the worker. While open, statistics reads go directly to PostgreSQL. Cache invalidation is best-effort; the 15-second TTL bounds stale statistics if invalidation cannot run.
 
 | Dependency | Current behavior | Production improvement |
 |---|---|---|
