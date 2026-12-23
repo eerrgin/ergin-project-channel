@@ -69,6 +69,10 @@ variable "vpc_id" {
 variable "public_subnet_ids" {
  description = "At least two public subnets in different Availability Zones for the ALB"
  type        = list(string)
+ validation {
+  condition     = length(var.public_subnet_ids) >= 2
+  error_message = "The ALB requires at least two public subnets."
+ }
 }
 variable "acm_certificate_arn" {
  description = "ACM certificate ARN in the same AWS region as the ALB"
@@ -84,4 +88,10 @@ variable "otel_exporter_otlp_endpoint" {
  description = "Optional OTLP HTTP endpoint for distributed tracing"
  type        = string
  default     = ""
+}
+
+variable "api_token_secret_arn" {
+ description = "Secrets Manager ARN containing a random API bearer token of at least 32 characters"
+ type        = string
+ sensitive   = true
 }
