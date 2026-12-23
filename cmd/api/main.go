@@ -250,6 +250,8 @@ func(w *statusWriter) WriteHeader(code int){ w.status=code; w.ResponseWriter.Wri
 func (a *application) worker(ctx context.Context){
  for ctx.Err()==nil {
   ch,err:=a.broker.Channel(); if err!=nil { log.Printf("worker channel: %v",err); time.Sleep(time.Second); continue }
+  if err=ch.Confirm(false); err!=nil { _=ch.Close(); log.Printf("worker confirms: %v",err); time.Sleep(time.Second); continue }
+  confirms:=ch.NotifyPublish(make(chan amqp.Confirmation,32))
   _=ch.Qos(32,0,false)
   deliveries,err:=ch.Consume(a.cfg.queue,"api-worker",false,false,false,false,nil)
   if err!=nil { _=ch.Close(); log.Printf("worker consume: %v",err); time.Sleep(time.Second); continue }
@@ -257,7 +259,18 @@ func (a *application) worker(ctx context.Context){
    var item struct { IdempotencyKey string `json:"idempotency_key"`; Type string `json:"type"`; Payload json.RawMessage `json:"payload"` }
    if json.Unmarshal(d.Body,&item)!=nil { _=d.Nack(false,false); continue }
    _,err=a.db.Exec(ctx,"INSERT INTO jobs (idempotency_key,job_type,payload,status) VALUES ($1,$2,$3,'processed') ON CONFLICT (idempotency_key) DO NOTHING",item.IdempotencyKey,item.Type,item.Payload)
-   if err!=nil { log.Printf("persist job: %v",err); _=d.Nack(false,true); continue }
+   if err!=nil {
+    log.Printf("persist job: %v",err)
+    retryCount:=int32(0)
+    if raw,ok:=d.Headers["x-retry-count"]; ok { switch n:=raw.(type) { case int32: retryCount=n; case int64: retryCount=int32(n) } }
+    if retryCount>=5 { _=d.Nack(false,false); continue }
+    headers:=amqp.Table{}
+    for k,v:=range d.Headers { headers[k]=v }
+    headers["x-retry-count"]=retryCount+1
+    pubErr:=ch.PublishWithContext(ctx,"",a.cfg.queue+".retry",false,false,amqp.Publishing{Headers:headers,ContentType:d.ContentType,DeliveryMode:amqp.Persistent,Timestamp:time.Now().UTC(),Body:d.Body})
+    if pubErr==nil { select { case confirmation:=<-confirms: if confirmation.Ack { _=d.Ack(false) } else { _=d.Nack(false,true) }; case <-ctx.Done(): _=d.Nack(false,true); case <-time.After(2*time.Second): _=d.Nack(false,true) } } else { _=d.Nack(false,true) }
+    continue
+   }
    a.invalidateJobCountCache(ctx)
    _=d.Ack(false)
   }
