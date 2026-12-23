@@ -34,6 +34,8 @@ jobs:
       - name: Unit tests
         run: go test -race -cover ./...
       - uses: docker/setup-buildx-action@v3
+      - name: Validate Docker Compose configuration
+        run: docker compose config --quiet
       - name: Build container image
         uses: docker/build-push-action@v6
         with:
@@ -74,3 +76,18 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+  infrastructure:
+    name: Terraform validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+      - name: Format Terraform
+        run: terraform fmt -recursive infra/terraform
+      - name: Initialize providers without remote state
+        run: terraform -chdir=infra/terraform init -backend=false -input=false
+      - name: Validate Terraform configuration
+        run: terraform -chdir=infra/terraform validate
