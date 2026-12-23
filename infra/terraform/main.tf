@@ -35,7 +35,7 @@ resource "aws_iam_role_policy" "read_runtime_secrets" {
   Statement = [{
    Effect = "Allow"
    Action = ["secretsmanager:GetSecretValue"]
-   Resource = concat([var.database_url_secret_arn, var.redis_url_secret_arn, var.amqp_url_secret_arn], var.read_database_url_secret_arn == "" ? [] : [var.read_database_url_secret_arn])
+   Resource = concat([var.database_url_secret_arn, var.redis_url_secret_arn, var.amqp_url_secret_arn, var.api_token_secret_arn], var.read_database_url_secret_arn == "" ? [] : [var.read_database_url_secret_arn])
   }]
  })
 }
@@ -53,9 +53,10 @@ resource "aws_ecs_task_definition" "app" {
   secrets = concat([
    { name = "DATABASE_URL", valueFrom = var.database_url_secret_arn },
    { name = "REDIS_URL", valueFrom = var.redis_url_secret_arn },
-   { name = "AMQP_URL", valueFrom = var.amqp_url_secret_arn }
+   { name = "AMQP_URL", valueFrom = var.amqp_url_secret_arn },
+   { name = "API_TOKEN", valueFrom = var.api_token_secret_arn }
   ], var.read_database_url_secret_arn == "" ? [] : [{ name = "READ_DATABASE_URL", valueFrom = var.read_database_url_secret_arn }])
-  environment = concat([{ name = "HTTP_ADDR", value = ":8080" }], var.otel_exporter_otlp_endpoint == "" ? [] : [{ name = "OTEL_EXPORTER_OTLP_ENDPOINT", value = var.otel_exporter_otlp_endpoint }])
+  environment = concat([{ name = "HTTP_ADDR", value = ":8080" }, { name = "APP_ENV", value = "production" }], var.otel_exporter_otlp_endpoint == "" ? [] : [{ name = "OTEL_EXPORTER_OTLP_ENDPOINT", value = var.otel_exporter_otlp_endpoint }])
   portMappings = [{ containerPort = 8080, protocol = "tcp" }]
   logConfiguration = {
    logDriver = "awslogs"
@@ -152,6 +153,25 @@ resource "aws_lb_listener" "http_redirect" {
  }
 }
 output "load_balancer_dns_name" { value = aws_lb.app.dns_name }
+
+resource "aws_lb_listener_rule" "block_metrics" {
+ listener_arn = aws_lb_listener.https.arn
+ priority     = 1
+ action {
+  type = "fixed-response"
+  fixed_response {
+   content_type = "text/plain"
+   message_body = "Not Found"
+   status_code  = "404"
+  }
+ }
+ condition {
+  path_pattern {
+   values = ["/metrics"]
+  }
+ }
+}
+
 
 
 resource "aws_ecs_service" "app" {
