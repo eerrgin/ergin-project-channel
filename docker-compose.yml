@@ -3,6 +3,8 @@ services:
     build: .
     environment:
       HTTP_ADDR: :8080
+      APP_ENV: development
+      API_TOKEN: ${API_TOKEN:-local-development-token-change-me}
       DATABASE_URL: postgres://app:app@postgres:5432/app?sslmode=disable
       READ_DATABASE_URL: ${READ_DATABASE_URL:-}
       OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
