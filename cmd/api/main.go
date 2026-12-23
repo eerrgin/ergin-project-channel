@@ -278,7 +278,15 @@ func (a *application) worker(ctx context.Context){
   for d:=range deliveries {
    var item struct { IdempotencyKey string `json:"idempotency_key"`; Type string `json:"type"`; Payload json.RawMessage `json:"payload"` }
    if json.Unmarshal(d.Body,&item)!=nil { _=d.Nack(false,false); continue }
-   _,err=a.db.Exec(ctx,"INSERT INTO jobs (idempotency_key,job_type,payload,status) VALUES ($1,$2,$3,'processed') ON CONFLICT (idempotency_key) DO NOTHING",item.IdempotencyKey,item.Type,item.Payload)
+   tx,txErr:=a.db.Begin(ctx)
+   if txErr==nil {
+    var jobID int64
+    txErr=tx.QueryRow(ctx,"INSERT INTO jobs (idempotency_key,job_type,payload,status) VALUES ($1,$2,$3,'processed') ON CONFLICT (idempotency_key) DO NOTHING RETURNING id",item.IdempotencyKey,item.Type,item.Payload).Scan(&jobID)
+    if errors.Is(txErr,pgx.ErrNoRows) { _=tx.Rollback(ctx); a.invalidateJobCountCache(ctx); _=d.Ack(false); continue }
+    if txErr==nil { _,txErr=tx.Exec(ctx,"INSERT INTO job_events (job_id,job_type,payload) VALUES ($1,$2,$3)",jobID,item.Type,item.Payload) }
+    if txErr==nil { txErr=tx.Commit(ctx) } else { _=tx.Rollback(ctx) }
+   }
+   err=txErr
    if err!=nil {
     log.Printf("persist job: %v",err)
     retryCount:=int32(0)
