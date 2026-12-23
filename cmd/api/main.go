@@ -32,6 +32,7 @@ type application struct {
  limiter chan struct{}
  rateLimiter *rate.Limiter
  inFlight atomic.Int64
+ inFlightGauge prometheus.Gauge
  requests *prometheus.CounterVec
  latency *prometheus.HistogramVec
 }
@@ -55,8 +56,9 @@ func newApplication(c config) (*application,error) {
  if err!=nil { broker.Close(); db.Close(); cache.Close(); return nil,err }
  req:=prometheus.NewCounterVec(prometheus.CounterOpts{Name:"http_requests_total",Help:"Completed HTTP requests."},[]string{"method","route","status"})
  lat:=prometheus.NewHistogramVec(prometheus.HistogramOpts{Name:"http_request_duration_seconds",Help:"HTTP request latency."},[]string{"method","route"})
- prometheus.MustRegister(req,lat)
- return &application{cfg:c,db:db,cache:cache,broker:broker,limiter:make(chan struct{},c.maxConcurrent),rateLimiter:rate.NewLimiter(1000,2000),requests:req,latency:lat},nil
+ inFlightGauge:=prometheus.NewGauge(prometheus.GaugeOpts{Name:"requests_in_flight",Help:"Requests currently being processed."})
+ prometheus.MustRegister(req,lat,inFlightGauge)
+ return &application{cfg:c,db:db,cache:cache,broker:broker,limiter:make(chan struct{},c.maxConcurrent),rateLimiter:rate.NewLimiter(1000,2000),requests:req,latency:lat,inFlightGauge:inFlightGauge},nil
 }
 func (a *application) close(){ _=a.broker.Close(); _=a.cache.Close(); a.db.Close() }
 func writeJSON(w http.ResponseWriter,status int,v any){ w.Header().Set("Content-Type","application/json"); w.WriteHeader(status); _=json.NewEncoder(w).Encode(v) }
@@ -99,14 +101,30 @@ func (a *application) stats(w http.ResponseWriter,r *http.Request){
 }
 func (a *application) middleware(next http.Handler) http.Handler {
  return http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
-  if !a.rateLimiter.Allow() { w.Header().Set("Retry-After","1"); http.Error(w,"rate limit exceeded",http.StatusTooManyRequests); return }
-  select { case a.limiter<-struct{}{}: defer func(){<-a.limiter}(); default: http.Error(w,"server busy",503); return }
-  a.inFlight.Add(1); defer a.inFlight.Add(-1)
-  start:=time.Now(); rw:=&statusWriter{ResponseWriter:w,status:200}; next.ServeHTTP(rw,r)
+  start:=time.Now()
+  rw:=&statusWriter{ResponseWriter:w,status:200}
   route:="unmatched"
   switch r.URL.Path { case "/healthz": route="/healthz"; case "/readyz": route="/readyz"; case "/metrics": route="/metrics"; case "/v1/jobs": route="/v1/jobs"; case "/v1/stats": route="/v1/stats" }
-  a.requests.WithLabelValues(r.Method,route,strconv.Itoa(rw.status)).Inc()
-  a.latency.WithLabelValues(r.Method,route).Observe(time.Since(start).Seconds())
+  defer func(){
+   a.requests.WithLabelValues(r.Method,route,strconv.Itoa(rw.status)).Inc()
+   a.latency.WithLabelValues(r.Method,route).Observe(time.Since(start).Seconds())
+  }()
+  if !a.rateLimiter.Allow() {
+   rw.Header().Set("Retry-After","1")
+   http.Error(rw,"rate limit exceeded",http.StatusTooManyRequests)
+   return
+  }
+  select {
+  case a.limiter<-struct{}{}:
+   defer func(){<-a.limiter}()
+  default:
+   http.Error(rw,"server busy",http.StatusServiceUnavailable)
+   return
+  }
+  a.inFlight.Add(1)
+  a.inFlightGauge.Inc()
+  defer func(){ a.inFlight.Add(-1); a.inFlightGauge.Dec() }()
+  next.ServeHTTP(rw,r)
  })
 }
 type statusWriter struct{ http.ResponseWriter; status int }
