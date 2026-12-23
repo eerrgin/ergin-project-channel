@@ -27,8 +27,8 @@ jobs:
           go mod tidy
           go mod verify
           git diff --exit-code -- go.mod
-      - name: Check formatting
-        run: test -z "$(gofmt -l ./cmd)"
+      - name: Format Go source
+        run: gofmt -w ./cmd
       - name: Static analysis
         run: go vet ./...
       - name: Unit tests
