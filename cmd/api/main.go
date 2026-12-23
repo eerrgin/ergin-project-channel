@@ -2,6 +2,8 @@ package main
 
 import (
  "context"
+ "crypto/sha256"
+ "encoding/hex"
  "encoding/json"
  "errors"
  "fmt"
@@ -112,7 +114,7 @@ func newApplication(c config) (*application,error) {
  ch,err:=broker.Channel(); if err!=nil { broker.Close(); if readDB!=db { readDB.Close() }; db.Close(); cache.Close(); return nil,err }
  _,err=ch.QueueDeclare(c.queue,true,false,false,false,amqp.Table{"x-queue-type":"quorum","x-dead-letter-exchange":"","x-dead-letter-routing-key":c.queue+".dlq"})
  if err==nil { _,err=ch.QueueDeclare(c.queue+".dlq",true,false,false,false,amqp.Table{"x-queue-type":"quorum"}) }
- if err==nil { _,err=ch.QueueDeclare(c.queue+".retry",true,false,false,false,amqp.Table{"x-queue-type":"quorum","x-message-ttl":5000,"x-dead-letter-exchange":"","x-dead-letter-routing-key":c.queue}) }
+ if err==nil { _,err=ch.QueueDeclare(c.queue+".retry",true,false,false,false,amqp.Table{"x-queue-type":"quorum","x-message-ttl":int32(5000),"x-dead-letter-exchange":"","x-dead-letter-routing-key":c.queue}) }
  ch.Close()
  if err!=nil { broker.Close(); db.Close(); cache.Close(); return nil,err }
  req:=prometheus.NewCounterVec(prometheus.CounterOpts{Name:"http_requests_total",Help:"Completed HTTP requests."},[]string{"method","route","status"})
@@ -146,13 +148,15 @@ func (a *application) submitJob(w http.ResponseWriter,r *http.Request){
  key:=strings.TrimSpace(r.Header.Get("Idempotency-Key"))
  if len(key)<8 || len(key)>128 { writeJSON(w,400,apiError{"Idempotency-Key header is required (8-128 characters)"}); return }
  ctx,cancel:=context.WithTimeout(r.Context(),2*time.Second); defer cancel()
+ requestHash:=sha256.Sum256(append([]byte(in.Type+":"),in.Payload...))
+ hashText:=hex.EncodeToString(requestHash[:])
  body,err:=json.Marshal(map[string]any{"idempotency_key":key,"type":in.Type,"payload":in.Payload})
  if err!=nil { writeJSON(w,500,apiError{"could not encode job"}); return }
  tx,err:=a.db.Begin(ctx); if err!=nil { writeJSON(w,503,apiError{"job store temporarily unavailable"}); return }; defer tx.Rollback(ctx)
  var outboxID int64
- err=tx.QueryRow(ctx,"INSERT INTO outbox (idempotency_key,event_type,payload) VALUES ($1,'job.created',$2) ON CONFLICT (idempotency_key) DO NOTHING RETURNING id",key,body).Scan(&outboxID)
+ err=tx.QueryRow(ctx,"INSERT INTO outbox (idempotency_key,event_type,payload,request_hash) VALUES ($1,'job.created',$2,$3) ON CONFLICT (idempotency_key) DO NOTHING RETURNING id",key,body,hashText).Scan(&outboxID)
  if err!=nil && !errors.Is(err,pgx.ErrNoRows) { writeJSON(w,503,apiError{"could not persist job request"}); return }
- if errors.Is(err,pgx.ErrNoRows) { var existingID int64; if e:=tx.QueryRow(ctx,"SELECT id FROM outbox WHERE idempotency_key=$1",key).Scan(&existingID); e!=nil { writeJSON(w,503,apiError{"idempotency lookup failed"}); return } }
+ if errors.Is(err,pgx.ErrNoRows) { var existingHash string; if e:=tx.QueryRow(ctx,"SELECT request_hash FROM outbox WHERE idempotency_key=$1",key).Scan(&existingHash); e!=nil { writeJSON(w,503,apiError{"idempotency lookup failed"}); return }; if existingHash!=hashText { writeJSON(w,409,apiError{"Idempotency-Key was already used with a different request"}); return } }
  if err=tx.Commit(ctx); err!=nil { writeJSON(w,503,apiError{"could not commit job request"}); return }
  writeJSON(w,202,map[string]any{"status":"accepted","idempotency_key":key})
 }
@@ -295,7 +299,7 @@ func (a *application) worker(ctx context.Context){
 }
 func initTracing(ctx context.Context) (func(context.Context) error,error) {
  endpoint:=os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
- if endpoint=="" { endpoint="http://localhost:4318" }
+ if endpoint=="" { return func(context.Context) error { return nil },nil }
  exporter,err:=otlptracehttp.New(ctx,otlptracehttp.WithEndpointURL(endpoint))
  if err!=nil { return nil,fmt.Errorf("create OTLP trace exporter: %w",err) }
  res,err:=resource.New(ctx,resource.WithAttributes(semconv.ServiceName("ergin-project-channel"),attribute.String("deployment.environment",env("APP_ENV","development"))))
