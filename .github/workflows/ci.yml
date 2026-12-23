@@ -106,7 +106,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Run k6 profile
         run: |
-          docker run --rm -v "${{ github.workspace }}:/work" -w /work -e BASE_URL="${{ inputs.base_url }}" grafana/k6:0.55.0 run --summary-export=load-summary.json load/k6.js
+          docker run --rm -v "${{ github.workspace }}:/work" -w /work -e BASE_URL="${{ inputs.base_url }}" -e API_TOKEN="${{ secrets.API_TOKEN }}" grafana/k6:0.55.0 run --summary-export=load-summary.json load/k6.js
       - uses: actions/upload-artifact@v4
         if: always()
         with:
