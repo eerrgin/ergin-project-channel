@@ -12,3 +12,4 @@ CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox (available_at,id) WHERE 
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency_key ON jobs (idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_jobs_created_at_brin ON jobs USING BRIN (created_at);
+ALTER TABLE outbox ADD COLUMN IF NOT EXISTS request_hash TEXT NOT NULL DEFAULT '';
