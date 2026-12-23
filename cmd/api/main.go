@@ -33,8 +33,8 @@ type application struct {
  requests *prometheus.CounterVec
  latency *prometheus.HistogramVec
 }
-type jobRequest struct { Type string \x60json:"type"\x60; Payload json.RawMessage \x60json:"payload"\x60 }
-type apiError struct { Error string \x60json:"error"\x60 }
+type jobRequest struct { Type string `json:"type"`; Payload json.RawMessage `json:"payload"` }
+type apiError struct { Error string `json:"error"` }
 
 func env(key, fallback string) string { if v:=os.Getenv(key); v!="" { return v }; return fallback }
 func loadConfig() config {
@@ -114,7 +114,7 @@ func (a *application) worker(ctx context.Context){
   deliveries,err:=ch.Consume(a.cfg.queue,"api-worker",false,false,false,false,nil)
   if err!=nil { _=ch.Close(); log.Printf("worker consume: %v",err); time.Sleep(time.Second); continue }
   for d:=range deliveries {
-   var item struct { Type string \x60json:"type"\x60; Payload json.RawMessage \x60json:"payload"\x60 }
+   var item struct { Type string `json:"type"`; Payload json.RawMessage `json:"payload"` }
    if json.Unmarshal(d.Body,&item)!=nil { _=d.Nack(false,false); continue }
    _,err=a.db.Exec(ctx,"INSERT INTO jobs (job_type,payload,status) VALUES ($1,$2,'processed')",item.Type,item.Payload)
    if err!=nil { log.Printf("persist job: %v",err); _=d.Nack(false,true); continue }
