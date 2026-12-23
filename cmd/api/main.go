@@ -3,6 +3,7 @@ package main
 import (
  "context"
  "crypto/sha256"
+ "crypto/subtle"
  "encoding/hex"
  "encoding/json"
  "errors"
@@ -35,7 +36,7 @@ import (
  amqp "github.com/rabbitmq/amqp091-go"
 )
 
-type config struct { addr, databaseURL, readDatabaseURL, redisURL, amqpURL, queue string; maxConcurrent int }
+type config struct { addr, databaseURL, readDatabaseURL, redisURL, amqpURL, queue, apiToken string; maxConcurrent int }
 type application struct {
  cfg config
  db *pgxpool.Pool
@@ -100,9 +101,10 @@ func (b *circuitBreaker) Failure() {
 func env(key, fallback string) string { if v:=os.Getenv(key); v!="" { return v }; return fallback }
 func loadConfig() config {
  n,err:=strconv.Atoi(env("MAX_CONCURRENT_REQUESTS","2048")); if err!=nil || n<1 { n=2048 }
- return config{addr:env("HTTP_ADDR",":8080"),databaseURL:env("DATABASE_URL","postgres://app:app@localhost:5432/app?sslmode=disable"),readDatabaseURL:os.Getenv("READ_DATABASE_URL"),redisURL:env("REDIS_URL","redis://localhost:6379/0"),amqpURL:env("AMQP_URL","amqp://app:app@localhost:5672/"),queue:env("QUEUE_NAME","jobs-v2"),maxConcurrent:n}
+ return config{addr:env("HTTP_ADDR",":8080"),databaseURL:env("DATABASE_URL","postgres://app:app@localhost:5432/app?sslmode=disable"),readDatabaseURL:os.Getenv("READ_DATABASE_URL"),redisURL:env("REDIS_URL","redis://localhost:6379/0"),amqpURL:env("AMQP_URL","amqp://app:app@localhost:5672/"),queue:env("QUEUE_NAME","jobs-v2"),apiToken:os.Getenv("API_TOKEN"),maxConcurrent:n}
 }
 func newApplication(c config) (*application,error) {
+ if strings.EqualFold(env("APP_ENV","development"),"production") && len(c.apiToken)<32 { return nil,fmt.Errorf("API_TOKEN must contain at least 32 characters in production") }
  ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second); defer cancel()
  db,err:=pgxpool.New(ctx,c.databaseURL); if err!=nil { return nil,fmt.Errorf("postgres config: %w",err) }
  if err=db.Ping(ctx); err!=nil { db.Close(); return nil,fmt.Errorf("postgres ping: %w",err) }
@@ -255,6 +257,10 @@ func (a *application) middleware(next http.Handler) http.Handler {
    a.requests.WithLabelValues(r.Method,route,strconv.Itoa(rw.status)).Inc()
    a.latency.WithLabelValues(r.Method,route).Observe(time.Since(start).Seconds())
   }()
+  if strings.HasPrefix(r.URL.Path,"/v1/") && a.cfg.apiToken!="" {
+   supplied:=strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"),"Bearer "))
+   if subtle.ConstantTimeCompare([]byte(supplied),[]byte(a.cfg.apiToken))!=1 { http.Error(rw,"unauthorized",http.StatusUnauthorized); return }
+  }
   if !a.rateLimiter.Allow() {
    rw.Header().Set("Retry-After","1")
    http.Error(rw,"rate limit exceeded",http.StatusTooManyRequests)
