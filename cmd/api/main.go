@@ -103,7 +103,8 @@ func (a *application) middleware(next http.Handler) http.Handler {
   select { case a.limiter<-struct{}{}: defer func(){<-a.limiter}(); default: http.Error(w,"server busy",503); return }
   a.inFlight.Add(1); defer a.inFlight.Add(-1)
   start:=time.Now(); rw:=&statusWriter{ResponseWriter:w,status:200}; next.ServeHTTP(rw,r)
-  route:=r.URL.Path; if strings.HasPrefix(route,"/v1/jobs/"){route="/v1/jobs/:id"}
+  route:="unmatched"
+  switch r.URL.Path { case "/healthz": route="/healthz"; case "/readyz": route="/readyz"; case "/metrics": route="/metrics"; case "/v1/jobs": route="/v1/jobs"; case "/v1/stats": route="/v1/stats" }
   a.requests.WithLabelValues(r.Method,route,strconv.Itoa(rw.status)).Inc()
   a.latency.WithLabelValues(r.Method,route).Observe(time.Since(start).Seconds())
  })
