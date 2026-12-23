@@ -35,7 +35,7 @@ resource "aws_iam_role_policy" "read_runtime_secrets" {
   Statement = [{
    Effect = "Allow"
    Action = ["secretsmanager:GetSecretValue"]
-   Resource = [var.database_url_secret_arn, var.redis_url_secret_arn, var.amqp_url_secret_arn]
+   Resource = concat([var.database_url_secret_arn, var.redis_url_secret_arn, var.amqp_url_secret_arn], var.read_database_url_secret_arn == "" ? [] : [var.read_database_url_secret_arn])
   }]
  })
 }
@@ -50,12 +50,12 @@ resource "aws_ecs_task_definition" "app" {
   name = "api"
   image = var.container_image
   essential = true
-  environment = [{ name = "HTTP_ADDR", value = ":8080" }]
-  secrets = [
+  secrets = concat([
    { name = "DATABASE_URL", valueFrom = var.database_url_secret_arn },
    { name = "REDIS_URL", valueFrom = var.redis_url_secret_arn },
    { name = "AMQP_URL", valueFrom = var.amqp_url_secret_arn }
-  ]
+  ], var.read_database_url_secret_arn == "" ? [] : [{ name = "READ_DATABASE_URL", valueFrom = var.read_database_url_secret_arn }])
+  environment = concat([{ name = "HTTP_ADDR", value = ":8080" }], var.otel_exporter_otlp_endpoint == "" ? [] : [{ name = "OTEL_EXPORTER_OTLP_ENDPOINT", value = var.otel_exporter_otlp_endpoint }])
   portMappings = [{ containerPort = 8080, protocol = "tcp" }]
   logConfiguration = {
    logDriver = "awslogs"
