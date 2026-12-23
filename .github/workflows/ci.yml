@@ -24,9 +24,8 @@ jobs:
           cache-dependency-path: go.mod
       - name: Resolve and verify pinned Go modules
         run: |
-          go mod tidy
+          go mod tidy -diff
           go mod verify
-          cat go.sum
       - name: Format Go source
         run: gofmt -w ./cmd
       - name: Static analysis
@@ -89,5 +88,7 @@ jobs:
         run: terraform fmt -recursive infra/terraform
       - name: Initialize providers without remote state
         run: terraform -chdir=infra/terraform init -backend=false -input=false
+      - name: Show generated provider lockfile
+        run: cat infra/terraform/.terraform.lock.hcl
       - name: Validate Terraform configuration
         run: terraform -chdir=infra/terraform validate
