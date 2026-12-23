@@ -26,8 +26,12 @@ variable "private_subnet_ids" {
  type        = list(string)
 }
 variable "security_group_ids" {
- description = "Existing security groups allowing the required service traffic"
+ description = "Existing ECS task security group IDs; the first receives the ALB ingress rule"
  type        = list(string)
+ validation {
+  condition     = length(var.security_group_ids) > 0
+  error_message = "At least one ECS task security group is required."
+ }
 }
 variable "desired_count" {
  type    = number
@@ -69,4 +73,15 @@ variable "public_subnet_ids" {
 variable "acm_certificate_arn" {
  description = "ACM certificate ARN in the same AWS region as the ALB"
  type        = string
+}
+
+variable "read_database_url_secret_arn" {
+ description = "Optional Secrets Manager ARN containing the read replica DATABASE_URL"
+ type        = string
+ default     = ""
+}
+variable "otel_exporter_otlp_endpoint" {
+ description = "Optional OTLP HTTP endpoint for distributed tracing"
+ type        = string
+ default     = ""
 }
