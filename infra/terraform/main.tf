@@ -69,6 +69,91 @@ resource "aws_ecs_task_definition" "app" {
 }
 output "ecs_cluster_name" { value = aws_ecs_cluster.app.name }
 
+resource "aws_security_group" "alb" {
+ name        = "${var.name}-alb"
+ description = "Public HTTPS ingress for the ECS service"
+ vpc_id      = var.vpc_id
+
+ ingress {
+  description = "HTTP redirect"
+  from_port = 80
+  to_port = 80
+  protocol = "tcp"
+  cidr_blocks = ["0.0.0.0/0"]
+ }
+ ingress {
+  description = "HTTPS"
+  from_port = 443
+  to_port = 443
+  protocol = "tcp"
+  cidr_blocks = ["0.0.0.0/0"]
+ }
+ egress {
+  from_port = 0
+  to_port = 0
+  protocol = "-1"
+  cidr_blocks = ["0.0.0.0/0"]
+ }
+}
+
+resource "aws_vpc_security_group_ingress_rule" "app_from_alb" {
+ security_group_id            = var.security_group_ids[0]
+ referenced_security_group_id = aws_security_group.alb.id
+ ip_protocol                  = "tcp"
+ from_port                    = 8080
+ to_port                      = 8080
+ description                  = "Allow API traffic only from the ALB"
+}
+
+resource "aws_lb" "app" {
+ name               = "${var.name}-alb"
+ internal           = false
+ load_balancer_type = "application"
+ security_groups    = [aws_security_group.alb.id]
+ subnets            = var.public_subnet_ids
+}
+resource "aws_lb_target_group" "app" {
+ name        = "${var.name}-tg"
+ port        = 8080
+ protocol    = "HTTP"
+ target_type = "ip"
+ vpc_id      = var.vpc_id
+ health_check {
+  enabled             = true
+  path                = "/readyz"
+  matcher             = "200"
+  interval            = 30
+  healthy_threshold   = 2
+  unhealthy_threshold = 3
+ }
+}
+resource "aws_lb_listener" "https" {
+ load_balancer_arn = aws_lb.app.arn
+ port              = 443
+ protocol          = "HTTPS"
+ certificate_arn   = var.acm_certificate_arn
+ ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
+ default_action {
+  type             = "forward"
+  target_group_arn = aws_lb_target_group.app.arn
+ }
+}
+resource "aws_lb_listener" "http_redirect" {
+ load_balancer_arn = aws_lb.app.arn
+ port              = 80
+ protocol          = "HTTP"
+ default_action {
+  type = "redirect"
+  redirect {
+   port        = "443"
+   protocol    = "HTTPS"
+   status_code = "HTTP_301"
+  }
+ }
+}
+output "load_balancer_dns_name" { value = aws_lb.app.dns_name }
+
+
 resource "aws_ecs_service" "app" {
  name            = var.name
  cluster         = aws_ecs_cluster.app.id
@@ -76,6 +161,13 @@ resource "aws_ecs_service" "app" {
  desired_count   = var.desired_count
  launch_type     = "FARGATE"
  platform_version = "LATEST"
+
+ load_balancer {
+  target_group_arn = aws_lb_target_group.app.arn
+  container_name   = "api"
+  container_port   = 8080
+ }
+ depends_on = [aws_lb_listener.https]
 
  network_configuration {
   subnets          = var.private_subnet_ids
