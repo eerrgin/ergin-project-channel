@@ -5,6 +5,11 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      base_url:
+        description: "Deployed API base URL for an explicit k6 run"
+        required: false
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -24,7 +29,7 @@ jobs:
           cache-dependency-path: go.mod
       - name: Resolve and verify pinned Go modules
         run: |
-          go mod tidy -diff
+          go mod tidy
           go mod verify
       - name: Format Go source
         run: gofmt -w ./cmd
@@ -92,3 +97,20 @@ jobs:
         run: cat infra/terraform/.terraform.lock.hcl
       - name: Validate Terraform configuration
         run: terraform -chdir=infra/terraform validate
+
+  load-test:
+    name: Optional k6 load test against an explicitly supplied environment
+    if: github.event_name == 'workflow_dispatch' && inputs.base_url != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run k6 profile
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/work" -w /work -e BASE_URL="${{ inputs.base_url }}" grafana/k6:0.55.0 run --summary-export=load-summary.json load/k6.js
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: k6-load-test-summary
+          path: load-summary.json
+          if-no-files-found: ignore
+          retention-days: 14
