@@ -118,7 +118,7 @@ func newApplication(c config) (*application,error) {
  if err==nil { _,err=ch.QueueDeclare(c.queue+".dlq",true,false,false,false,amqp.Table{"x-queue-type":"quorum"}) }
  if err==nil { _,err=ch.QueueDeclare(c.queue+".retry",true,false,false,false,amqp.Table{"x-queue-type":"quorum","x-message-ttl":int32(5000),"x-dead-letter-exchange":"","x-dead-letter-routing-key":c.queue}) }
  ch.Close()
- if err!=nil { broker.Close(); db.Close(); cache.Close(); return nil,err }
+ if err!=nil { broker.Close(); if readDB!=db { readDB.Close() }; db.Close(); cache.Close(); return nil,err }
  req:=prometheus.NewCounterVec(prometheus.CounterOpts{Name:"http_requests_total",Help:"Completed HTTP requests."},[]string{"method","route","status"})
  lat:=prometheus.NewHistogramVec(prometheus.HistogramOpts{Name:"http_request_duration_seconds",Help:"HTTP request latency."},[]string{"method","route"})
  inFlightGauge:=prometheus.NewGauge(prometheus.GaugeOpts{Name:"requests_in_flight",Help:"Requests currently being processed."})
