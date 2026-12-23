@@ -4,6 +4,8 @@ services:
     environment:
       HTTP_ADDR: :8080
       DATABASE_URL: postgres://app:app@postgres:5432/app?sslmode=disable
+      READ_DATABASE_URL: ${READ_DATABASE_URL:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
       REDIS_URL: redis://redis:6379/0
       AMQP_URL: amqp://app:app@rabbitmq:5672/
       MAX_CONCURRENT_REQUESTS: 2048
@@ -11,6 +13,7 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
       rabbitmq: { condition: service_healthy }
+      otel-collector: { condition: service_started }
     read_only: true
     tmpfs: ["/tmp"]
     security_opt: ["no-new-privileges:true"]
@@ -19,7 +22,7 @@ services:
   postgres:
     image: postgres:16-alpine
     environment: { POSTGRES_DB: app, POSTGRES_USER: app, POSTGRES_PASSWORD: app }
-    volumes: ["pgdata:/var/lib/postgresql/data", "./migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro"]
+    volumes: ["pgdata:/var/lib/postgresql/data", "./migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro", "./migrations/002_outbox_idempotency.sql:/docker-entrypoint-initdb.d/002_outbox_idempotency.sql:ro"]
     healthcheck: { test: ["CMD-SHELL", "pg_isready -U app -d app"], interval: 5s, timeout: 3s, retries: 20 }
   redis:
     image: redis:7-alpine
@@ -34,6 +37,19 @@ services:
       - prometheusdata:/prometheus
     ports: ["9090:9090"]
     depends_on: [api]
+    restart: unless-stopped
+  tempo:
+    image: grafana/tempo:2.6.1
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes: ["./monitoring/tempo.yaml:/etc/tempo.yaml:ro", "tempodata:/var/tempo"]
+    ports: ["3200:3200"]
+    restart: unless-stopped
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.116.1
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes: ["./monitoring/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro"]
+    ports: ["4317:4317", "4318:4318"]
+    depends_on: [tempo]
     restart: unless-stopped
   grafana:
     image: grafana/grafana:11.4.0
@@ -57,3 +73,4 @@ volumes:
   redisdata:
   prometheusdata:
   grafanadata:
+  tempodata:
