@@ -30,6 +30,7 @@ Requirements: Docker Compose, Go 1.23+ for local Go commands, and optionally k6.
 
     cp .env.example .env
     # Replace API_TOKEN and GRAFANA_ADMIN_PASSWORD with random local values.
+    set -a; . ./.env; set +a
     docker compose up --build
     # Existing named Postgres volume only: apply migrations 002 and 003 once.
     make migrate
@@ -69,6 +70,7 @@ Set `READ_DATABASE_URL` to a separately provisioned PostgreSQL read replica to r
 
 Create the `ergin-api-secrets` Secret out-of-band with `DATABASE_URL`, `REDIS_URL`, `AMQP_URL` and `API_TOKEN` (at least 32 random characters). Optionally include `READ_DATABASE_URL`. Configure an OTLP collector at the address in `infra/k8s/configmap.yaml`, then update the image to an immutable digest.
 
+    kubectl apply -f infra/k8s/tracing.yaml
     kubectl apply -f infra/k8s/configmap.yaml
     kubectl apply -f infra/k8s/deployment.yaml
     kubectl apply -f infra/k8s/service.yaml
