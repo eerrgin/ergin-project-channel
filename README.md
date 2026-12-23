@@ -26,8 +26,9 @@ Docker Compose provides local development with PostgreSQL, Redis, RabbitMQ, Prom
 
 ## Run locally
 
-Requirements: Docker Compose, Go 1.23+ for local Go commands, and optionally k6.
+Requirements: Docker Compose, Go 1.23+ for local Go commands, and optionally k6. Copy the example environment file and replace the local Grafana password before starting:
 
+    cp .env.example .env
     docker compose up --build
 
 Check health and metrics:
@@ -50,7 +51,7 @@ The API returns HTTP 202 after the broker confirms publication. The worker store
     go vet ./...
     k6 run load/k6.js
 
-The included k6 profile ramps to 500 virtual users. Thresholds are initial service objectives, not measured results. Record hardware, region, image digest, dataset size, p50/p95/p99, error rate, queue depth and database saturation when benchmarking.
+The architecture and failure behavior are documented in [docs/architecture.md](docs/architecture.md). The included k6 profile ramps to 500 virtual users. Thresholds are initial service objectives, not measured results. Record hardware, region, image digest, dataset size, p50/p95/p99, error rate, queue depth and database saturation when benchmarking.
 
 ## Kubernetes
 
@@ -63,11 +64,12 @@ Review and adapt infra/k8s. Create the ergin-api-secrets Secret out-of-band with
 
 ## AWS / Terraform
 
-See infra/terraform/README.md. Terraform is an infrastructure baseline, not a complete internet-facing production network. The included service expects pre-existing private subnets and security groups. Add VPC/subnets, load balancer/TLS, ECS service autoscaling, least-privilege IAM, Secrets Manager, managed PostgreSQL/Redis/broker, backups, alarms and remote state before production use. No cloud resource is created by repository CI.
+See infra/terraform/README.md. Terraform is an infrastructure baseline, not a complete internet-facing production network. The included service expects pre-existing private subnets, security groups and Secrets Manager entries for its database, Redis and broker URLs. Add VPC/subnets, load balancer/TLS, ECS service autoscaling, least-privilege IAM, Secrets Manager, managed PostgreSQL/Redis/broker, backups, alarms and remote state before production use. No cloud resource is created by repository CI.
 
 ## Security and operational boundaries
 
-- Never commit credentials, Terraform state, environment files or production data.
+- Never commit credentials, Terraform state, environment files or production data. The repository `.gitignore` excludes common local secret/state artifacts.
+- The API currently has no authentication or authorization. Keep it on trusted networks until identity, access control and tenant isolation are implemented.
 - Rotate demo credentials before any shared deployment.
 - Use TLS in transit and encryption at rest.
 - Add authentication/authorization, tenant isolation, idempotency keys, dead-letter handling, schema migration automation and audit logging before public exposure.
