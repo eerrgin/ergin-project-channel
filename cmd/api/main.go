@@ -1,0 +1,134 @@
+package main
+
+import (
+ "context"
+ "encoding/json"
+ "errors"
+ "fmt"
+ "log"
+ "net/http"
+ "os"
+ "os/signal"
+ "strconv"
+ "strings"
+ "sync/atomic"
+ "syscall"
+ "time"
+
+ "github.com/jackc/pgx/v5/pgxpool"
+ "github.com/prometheus/client_golang/prometheus"
+ "github.com/prometheus/client_golang/prometheus/promhttp"
+ "github.com/redis/go-redis/v9"
+ amqp "github.com/rabbitmq/amqp091-go"
+)
+
+type config struct { addr, databaseURL, redisURL, amqpURL, queue string; maxConcurrent int }
+type application struct {
+ cfg config
+ db *pgxpool.Pool
+ cache *redis.Client
+ broker *amqp.Connection
+ limiter chan struct{}
+ inFlight atomic.Int64
+ requests *prometheus.CounterVec
+ latency *prometheus.HistogramVec
+}
+type jobRequest struct { Type string \x60json:"type"\x60; Payload json.RawMessage \x60json:"payload"\x60 }
+type apiError struct { Error string \x60json:"error"\x60 }
+
+func env(key, fallback string) string { if v:=os.Getenv(key); v!="" { return v }; return fallback }
+func loadConfig() config {
+ n,err:=strconv.Atoi(env("MAX_CONCURRENT_REQUESTS","2048")); if err!=nil || n<1 { n=2048 }
+ return config{addr:env("HTTP_ADDR",":8080"),databaseURL:env("DATABASE_URL","postgres://app:app@localhost:5432/app?sslmode=disable"),redisURL:env("REDIS_URL","redis://localhost:6379/0"),amqpURL:env("AMQP_URL","amqp://app:app@localhost:5672/"),queue:env("QUEUE_NAME","jobs"),maxConcurrent:n}
+}
+func newApplication(c config) (*application,error) {
+ ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second); defer cancel()
+ db,err:=pgxpool.New(ctx,c.databaseURL); if err!=nil { return nil,fmt.Errorf("postgres config: %w",err) }
+ if err=db.Ping(ctx); err!=nil { db.Close(); return nil,fmt.Errorf("postgres ping: %w",err) }
+ opt,err:=redis.ParseURL(c.redisURL); if err!=nil { db.Close(); return nil,err }
+ cache:=redis.NewClient(opt); if err=cache.Ping(ctx).Err(); err!=nil { db.Close(); cache.Close(); return nil,fmt.Errorf("redis ping: %w",err) }
+ broker,err:=amqp.Dial(c.amqpURL); if err!=nil { db.Close(); cache.Close(); return nil,fmt.Errorf("rabbitmq dial: %w",err) }
+ ch,err:=broker.Channel(); if err!=nil { broker.Close(); db.Close(); cache.Close(); return nil,err }
+ _,err=ch.QueueDeclare(c.queue,true,false,false,false,amqp.Table{"x-queue-type":"quorum"}); ch.Close()
+ if err!=nil { broker.Close(); db.Close(); cache.Close(); return nil,err }
+ req:=prometheus.NewCounterVec(prometheus.CounterOpts{Name:"http_requests_total",Help:"Completed HTTP requests."},[]string{"method","route","status"})
+ lat:=prometheus.NewHistogramVec(prometheus.HistogramOpts{Name:"http_request_duration_seconds",Help:"HTTP request latency."},[]string{"method","route"})
+ prometheus.MustRegister(req,lat)
+ return &application{cfg:c,db:db,cache:cache,broker:broker,limiter:make(chan struct{},c.maxConcurrent),requests:req,latency:lat},nil
+}
+func (a *application) close(){ _=a.broker.Close(); _=a.cache.Close(); a.db.Close() }
+func writeJSON(w http.ResponseWriter,status int,v any){ w.Header().Set("Content-Type","application/json"); w.WriteHeader(status); _=json.NewEncoder(w).Encode(v) }
+func (a *application) routes() http.Handler {
+ mux:=http.NewServeMux()
+ mux.HandleFunc("GET /healthz",func(w http.ResponseWriter,r *http.Request){ writeJSON(w,200,map[string]string{"status":"alive"}) })
+ mux.HandleFunc("GET /readyz",a.ready)
+ mux.Handle("GET /metrics",promhttp.Handler())
+ mux.HandleFunc("POST /v1/jobs",a.submitJob)
+ mux.HandleFunc("GET /v1/stats",a.stats)
+ return a.middleware(mux)
+}
+func (a *application) ready(w http.ResponseWriter,r *http.Request){
+ ctx,cancel:=context.WithTimeout(r.Context(),1500*time.Millisecond); defer cancel()
+ if err:=a.db.Ping(ctx); err!=nil { writeJSON(w,503,apiError{"database unavailable"}); return }
+ if err:=a.cache.Ping(ctx).Err(); err!=nil { writeJSON(w,503,apiError{"cache unavailable"}); return }
+ if a.broker.IsClosed(){ writeJSON(w,503,apiError{"message broker unavailable"}); return }
+ writeJSON(w,200,map[string]string{"status":"ready"})
+}
+func (a *application) submitJob(w http.ResponseWriter,r *http.Request){
+ r.Body=http.MaxBytesReader(w,r.Body,1<<20)
+ var in jobRequest
+ dec:=json.NewDecoder(r.Body); dec.DisallowUnknownFields()
+ if err:=dec.Decode(&in); err!=nil || strings.TrimSpace(in.Type)=="" || len(in.Payload)==0 || !json.Valid(in.Payload) { writeJSON(w,400,apiError{"provide a type and valid JSON payload"}); return }
+ ctx,cancel:=context.WithTimeout(r.Context(),2*time.Second); defer cancel()
+ ch,err:=a.broker.Channel(); if err!=nil { writeJSON(w,503,apiError{"queue temporarily unavailable"}); return }; defer ch.Close()
+ if err=ch.Confirm(false); err!=nil { writeJSON(w,503,apiError{"publisher confirmation unavailable"}); return }
+ confirms:=ch.NotifyPublish(make(chan amqp.Confirmation,1))
+ body,_:=json.Marshal(map[string]any{"type":in.Type,"payload":in.Payload,"accepted_at":time.Now().UTC()})
+ err=ch.PublishWithContext(ctx,"",a.cfg.queue,false,false,amqp.Publishing{ContentType:"application/json",DeliveryMode:amqp.Persistent,Timestamp:time.Now().UTC(),Body:body})
+ if err!=nil { writeJSON(w,503,apiError{"could not enqueue job"}); return }
+ select { case c:=<-confirms: if !c.Ack { writeJSON(w,503,apiError{"broker rejected job"}); return }; case <-ctx.Done(): writeJSON(w,503,apiError{"queue confirmation timed out"}); return }
+ writeJSON(w,202,map[string]string{"status":"accepted"})
+}
+func (a *application) stats(w http.ResponseWriter,r *http.Request){
+ ctx,cancel:=context.WithTimeout(r.Context(),time.Second); defer cancel()
+ var count int64
+ if err:=a.db.QueryRow(ctx,"SELECT count(*) FROM jobs").Scan(&count); err!=nil { writeJSON(w,503,apiError{"statistics unavailable"}); return }
+ writeJSON(w,200,map[string]int64{"jobs_recorded":count,"requests_in_flight":a.inFlight.Load()})
+}
+func (a *application) middleware(next http.Handler) http.Handler {
+ return http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+  select { case a.limiter<-struct{}{}: defer func(){<-a.limiter}(); default: http.Error(w,"server busy",503); return }
+  a.inFlight.Add(1); defer a.inFlight.Add(-1)
+  start:=time.Now(); rw:=&statusWriter{ResponseWriter:w,status:200}; next.ServeHTTP(rw,r)
+  route:=r.URL.Path; if strings.HasPrefix(route,"/v1/jobs/"){route="/v1/jobs/:id"}
+  a.requests.WithLabelValues(r.Method,route,strconv.Itoa(rw.status)).Inc()
+  a.latency.WithLabelValues(r.Method,route).Observe(time.Since(start).Seconds())
+ })
+}
+type statusWriter struct{ http.ResponseWriter; status int }
+func(w *statusWriter) WriteHeader(code int){ w.status=code; w.ResponseWriter.WriteHeader(code) }
+func (a *application) worker(ctx context.Context){
+ for ctx.Err()==nil {
+  ch,err:=a.broker.Channel(); if err!=nil { log.Printf("worker channel: %v",err); time.Sleep(time.Second); continue }
+  _=ch.Qos(32,0,false)
+  deliveries,err:=ch.Consume(a.cfg.queue,"api-worker",false,false,false,false,nil)
+  if err!=nil { _=ch.Close(); log.Printf("worker consume: %v",err); time.Sleep(time.Second); continue }
+  for d:=range deliveries {
+   var item struct { Type string \x60json:"type"\x60; Payload json.RawMessage \x60json:"payload"\x60 }
+   if json.Unmarshal(d.Body,&item)!=nil { _=d.Nack(false,false); continue }
+   _,err=a.db.Exec(ctx,"INSERT INTO jobs (job_type,payload,status) VALUES ($1,$2,'processed')",item.Type,item.Payload)
+   if err!=nil { log.Printf("persist job: %v",err); _=d.Nack(false,true); continue }
+   _=d.Ack(false)
+  }
+  _=ch.Close()
+ }
+}
+func main(){
+ cfg:=loadConfig(); app,err:=newApplication(cfg); if err!=nil { log.Fatalf("startup failed: %v",err) }; defer app.close()
+ ctx,stop:=signal.NotifyContext(context.Background(),os.Interrupt,syscall.SIGTERM); defer stop()
+ go app.worker(ctx)
+ srv:=&http.Server{Addr:cfg.addr,Handler:app.routes(),ReadHeaderTimeout:5*time.Second,ReadTimeout:10*time.Second,WriteTimeout:15*time.Second,IdleTimeout:60*time.Second}
+ go func(){ <-ctx.Done(); c,cancel:=context.WithTimeout(context.Background(),10*time.Second); defer cancel(); _=srv.Shutdown(c) }()
+ log.Printf("API listening on %s",cfg.addr)
+ if err=srv.ListenAndServe(); err!=nil && !errors.Is(err,http.ErrServerClosed){ log.Fatalf("http server: %v",err) }
+}
