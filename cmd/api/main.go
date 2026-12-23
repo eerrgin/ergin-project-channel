@@ -109,7 +109,10 @@ func newApplication(c config) (*application,error) {
  db,err:=pgxpool.New(ctx,c.databaseURL); if err!=nil { return nil,fmt.Errorf("postgres config: %w",err) }
  if err=db.Ping(ctx); err!=nil { db.Close(); return nil,fmt.Errorf("postgres ping: %w",err) }
  readDB:=db
- if c.readDatabaseURL!="" { readDB,err=pgxpool.New(ctx,c.readDatabaseURL); if err!=nil { db.Close(); return nil,fmt.Errorf("read replica config: %w",err) }; if err=readDB.Ping(ctx); err!=nil { readDB.Close(); db.Close(); return nil,fmt.Errorf("read replica ping: %w",err) } }
+ if c.readDatabaseURL!="" {
+  replica,replicaErr:=pgxpool.New(ctx,c.readDatabaseURL)
+  if replicaErr!=nil { log.Printf("read replica configuration unavailable; using primary for reads: %v",replicaErr) } else if replicaErr=replica.Ping(ctx); replicaErr!=nil { replica.Close(); log.Printf("read replica unavailable; using primary for reads: %v",replicaErr) } else { readDB=replica }
+ }
  opt,err:=redis.ParseURL(c.redisURL); if err!=nil { if readDB!=db { readDB.Close() }; db.Close(); return nil,err }
  cache:=redis.NewClient(opt); cacheCtx,cancelCache:=context.WithTimeout(ctx,time.Second); if err=cache.Ping(cacheCtx).Err(); err!=nil { log.Printf("redis cache unavailable at startup; database fallback active: %v",err) }; cancelCache()
  broker,err:=amqp.Dial(c.amqpURL); if err!=nil { if readDB!=db { readDB.Close() }; db.Close(); cache.Close(); return nil,fmt.Errorf("rabbitmq dial: %w",err) }
@@ -243,7 +246,10 @@ func (a *application) stats(w http.ResponseWriter,r *http.Request){
   return
  }
  var count int64
- if err:=a.readDB.QueryRow(ctx,"SELECT count(*) FROM jobs").Scan(&count); err!=nil { writeJSON(w,503,apiError{"statistics unavailable"}); return }
+ if err:=a.readDB.QueryRow(ctx,"SELECT count(*) FROM jobs").Scan(&count); err!=nil {
+  if a.readDB!=a.db { log.Printf("read replica query failed; falling back to primary: %v",err); err=a.db.QueryRow(ctx,"SELECT count(*) FROM jobs").Scan(&count) }
+  if err!=nil { writeJSON(w,503,apiError{"statistics unavailable"}); return }
+ }
  a.cacheJobCount(ctx,count)
  writeJSON(w,200,map[string]int64{"jobs_recorded":count,"requests_in_flight":a.inFlight.Load()})
 }
