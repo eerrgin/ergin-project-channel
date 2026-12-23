@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+*.tfstate
+*.tfstate.*
+.terraform/
+*.log
+coverage.out
+bin/
+dist/
