@@ -4,6 +4,7 @@ import (
  "net/http/httptest"
  "os"
  "testing"
+ "time"
 )
 
 func TestLoadConfigUsesSafeConcurrencyDefault(t *testing.T) {
@@ -23,4 +24,27 @@ func TestWriteJSONSetsContentTypeAndStatus(t *testing.T) {
  writeJSON(rec,202,map[string]string{"status":"accepted"})
  if rec.Code!=202 { t.Fatalf("status=%d, want 202",rec.Code) }
  if got:=rec.Header().Get("Content-Type"); got!="application/json" { t.Fatalf("content type=%q",got) }
+}
+
+func TestCircuitBreakerOpensAndAllowsSingleHalfOpenProbe(t *testing.T) {
+ breaker := newCircuitBreaker(2, 10*time.Millisecond)
+ if !breaker.Allow() { t.Fatal("closed breaker should allow request") }
+ breaker.Failure()
+ if !breaker.Allow() { t.Fatal("breaker should remain closed below threshold") }
+ breaker.Failure()
+ if breaker.Allow() { t.Fatal("open breaker should reject requests") }
+ time.Sleep(15*time.Millisecond)
+ if !breaker.Allow() { t.Fatal("breaker should allow one half-open probe after timeout") }
+ if breaker.Allow() { t.Fatal("breaker should reject concurrent half-open probes") }
+ breaker.Success()
+ if !breaker.Allow() { t.Fatal("successful probe should close breaker") }
+}
+
+func TestCircuitBreakerReopensWhenHalfOpenProbeFails(t *testing.T) {
+ breaker := newCircuitBreaker(1, 10*time.Millisecond)
+ breaker.Failure()
+ time.Sleep(15*time.Millisecond)
+ if !breaker.Allow() { t.Fatal("breaker should allow half-open probe") }
+ breaker.Failure()
+ if breaker.Allow() { t.Fatal("failed half-open probe should reopen breaker") }
 }
