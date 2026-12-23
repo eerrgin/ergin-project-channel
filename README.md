@@ -18,7 +18,7 @@ Docker Compose provides local development with PostgreSQL, Redis, RabbitMQ, Prom
 - Concurrency: bounded in-flight request admission, explicit HTTP timeouts and graceful shutdown.
 - Async processing: durable RabbitMQ queue, persistent messages, publisher confirms, manual acknowledgements and retry on database failure.
 - Data: PostgreSQL JSONB persistence and indexes for time/type access patterns.
-- Cache infrastructure: Redis service and readiness integration. Cache policy is intentionally not fabricated where no endpoint currently needs cached data.
+- Cache and resilience: Redis cache-aside for job-count statistics with a 15-second TTL, worker-driven invalidation, database fallback and a bounded open/half-open circuit breaker.
 - Observability: Prometheus request counters, latency histograms, in-flight gauge, health/readiness endpoints, and a provisioned Grafana operations dashboard.
 - Orchestration: non-root container, Kubernetes resource requests/limits, startup/readiness/liveness probes and HPA.
 - IaC: Terraform AWS ECS cluster/task definition and CloudWatch log group baseline.
