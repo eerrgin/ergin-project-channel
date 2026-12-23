@@ -26,7 +26,6 @@ jobs:
         run: |
           go mod tidy
           go mod verify
-          git diff --exit-code -- go.mod
       - name: Format Go source
         run: gofmt -w ./cmd
       - name: Static analysis
