@@ -57,3 +57,16 @@ variable "amqp_url_secret_arn" {
  type        = string
  sensitive   = true
 }
+
+variable "vpc_id" {
+ description = "Existing VPC hosting public and private subnets"
+ type        = string
+}
+variable "public_subnet_ids" {
+ description = "At least two public subnets in different Availability Zones for the ALB"
+ type        = list(string)
+}
+variable "acm_certificate_arn" {
+ description = "ACM certificate ARN in the same AWS region as the ALB"
+ type        = string
+}
