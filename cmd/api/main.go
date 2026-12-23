@@ -16,6 +16,7 @@ import (
  "syscall"
  "time"
 
+ "github.com/jackc/pgx/v5"
  "github.com/jackc/pgx/v5/pgxpool"
  "github.com/prometheus/client_golang/prometheus"
  "github.com/prometheus/client_golang/prometheus/promhttp"
@@ -24,10 +25,11 @@ import (
  amqp "github.com/rabbitmq/amqp091-go"
 )
 
-type config struct { addr, databaseURL, redisURL, amqpURL, queue string; maxConcurrent int }
+type config struct { addr, databaseURL, readDatabaseURL, redisURL, amqpURL, queue string; maxConcurrent int }
 type application struct {
  cfg config
  db *pgxpool.Pool
+ readDB *pgxpool.Pool
  cache *redis.Client
  broker *amqp.Connection
  limiter chan struct{}
@@ -88,25 +90,30 @@ func (b *circuitBreaker) Failure() {
 func env(key, fallback string) string { if v:=os.Getenv(key); v!="" { return v }; return fallback }
 func loadConfig() config {
  n,err:=strconv.Atoi(env("MAX_CONCURRENT_REQUESTS","2048")); if err!=nil || n<1 { n=2048 }
- return config{addr:env("HTTP_ADDR",":8080"),databaseURL:env("DATABASE_URL","postgres://app:app@localhost:5432/app?sslmode=disable"),redisURL:env("REDIS_URL","redis://localhost:6379/0"),amqpURL:env("AMQP_URL","amqp://app:app@localhost:5672/"),queue:env("QUEUE_NAME","jobs"),maxConcurrent:n}
+ return config{addr:env("HTTP_ADDR",":8080"),databaseURL:env("DATABASE_URL","postgres://app:app@localhost:5432/app?sslmode=disable"),readDatabaseURL:os.Getenv("READ_DATABASE_URL"),redisURL:env("REDIS_URL","redis://localhost:6379/0"),amqpURL:env("AMQP_URL","amqp://app:app@localhost:5672/"),queue:env("QUEUE_NAME","jobs"),maxConcurrent:n}
 }
 func newApplication(c config) (*application,error) {
  ctx,cancel:=context.WithTimeout(context.Background(),5*time.Second); defer cancel()
  db,err:=pgxpool.New(ctx,c.databaseURL); if err!=nil { return nil,fmt.Errorf("postgres config: %w",err) }
  if err=db.Ping(ctx); err!=nil { db.Close(); return nil,fmt.Errorf("postgres ping: %w",err) }
- opt,err:=redis.ParseURL(c.redisURL); if err!=nil { db.Close(); return nil,err }
+ readDB:=db
+ if c.readDatabaseURL!="" { readDB,err=pgxpool.New(ctx,c.readDatabaseURL); if err!=nil { db.Close(); return nil,fmt.Errorf("read replica config: %w",err) }; if err=readDB.Ping(ctx); err!=nil { readDB.Close(); db.Close(); return nil,fmt.Errorf("read replica ping: %w",err) } }
+ opt,err:=redis.ParseURL(c.redisURL); if err!=nil { if readDB!=db { readDB.Close() }; db.Close(); return nil,err }
  cache:=redis.NewClient(opt); cacheCtx,cancelCache:=context.WithTimeout(ctx,time.Second); if err=cache.Ping(cacheCtx).Err(); err!=nil { log.Printf("redis cache unavailable at startup; database fallback active: %v",err) }; cancelCache()
- broker,err:=amqp.Dial(c.amqpURL); if err!=nil { db.Close(); cache.Close(); return nil,fmt.Errorf("rabbitmq dial: %w",err) }
- ch,err:=broker.Channel(); if err!=nil { broker.Close(); db.Close(); cache.Close(); return nil,err }
- _,err=ch.QueueDeclare(c.queue,true,false,false,false,amqp.Table{"x-queue-type":"quorum"}); ch.Close()
+ broker,err:=amqp.Dial(c.amqpURL); if err!=nil { if readDB!=db { readDB.Close() }; db.Close(); cache.Close(); return nil,fmt.Errorf("rabbitmq dial: %w",err) }
+ ch,err:=broker.Channel(); if err!=nil { broker.Close(); if readDB!=db { readDB.Close() }; db.Close(); cache.Close(); return nil,err }
+ _,err=ch.QueueDeclare(c.queue,true,false,false,false,amqp.Table{"x-queue-type":"quorum","x-dead-letter-exchange":"","x-dead-letter-routing-key":c.queue+".dlq"})
+ if err==nil { _,err=ch.QueueDeclare(c.queue+".dlq",true,false,false,false,amqp.Table{"x-queue-type":"quorum"}) }
+ if err==nil { _,err=ch.QueueDeclare(c.queue+".retry",true,false,false,false,amqp.Table{"x-queue-type":"quorum","x-message-ttl":5000,"x-dead-letter-exchange":"","x-dead-letter-routing-key":c.queue}) }
+ ch.Close()
  if err!=nil { broker.Close(); db.Close(); cache.Close(); return nil,err }
  req:=prometheus.NewCounterVec(prometheus.CounterOpts{Name:"http_requests_total",Help:"Completed HTTP requests."},[]string{"method","route","status"})
  lat:=prometheus.NewHistogramVec(prometheus.HistogramOpts{Name:"http_request_duration_seconds",Help:"HTTP request latency."},[]string{"method","route"})
  inFlightGauge:=prometheus.NewGauge(prometheus.GaugeOpts{Name:"requests_in_flight",Help:"Requests currently being processed."})
  prometheus.MustRegister(req,lat,inFlightGauge)
- return &application{cfg:c,db:db,cache:cache,broker:broker,limiter:make(chan struct{},c.maxConcurrent),rateLimiter:rate.NewLimiter(1000,2000),requests:req,latency:lat,inFlightGauge:inFlightGauge,cacheBreaker:newCircuitBreaker(5,10*time.Second)},nil
+ return &application{cfg:c,db:db,readDB:readDB,cache:cache,broker:broker,limiter:make(chan struct{},c.maxConcurrent),rateLimiter:rate.NewLimiter(1000,2000),requests:req,latency:lat,inFlightGauge:inFlightGauge,cacheBreaker:newCircuitBreaker(5,10*time.Second)},nil
 }
-func (a *application) close(){ _=a.broker.Close(); _=a.cache.Close(); a.db.Close() }
+func (a *application) close(){ _=a.broker.Close(); _=a.cache.Close(); if a.readDB!=a.db { a.readDB.Close() }; a.db.Close() }
 func writeJSON(w http.ResponseWriter,status int,v any){ w.Header().Set("Content-Type","application/json"); w.WriteHeader(status); _=json.NewEncoder(w).Encode(v) }
 func (a *application) routes() http.Handler {
  mux:=http.NewServeMux()
@@ -128,15 +135,41 @@ func (a *application) submitJob(w http.ResponseWriter,r *http.Request){
  var in jobRequest
  dec:=json.NewDecoder(r.Body); dec.DisallowUnknownFields()
  if err:=dec.Decode(&in); err!=nil || strings.TrimSpace(in.Type)=="" || len(in.Payload)==0 || !json.Valid(in.Payload) { writeJSON(w,400,apiError{"provide a type and valid JSON payload"}); return }
+ key:=strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+ if len(key)<8 || len(key)>128 { writeJSON(w,400,apiError{"Idempotency-Key header is required (8-128 characters)"}); return }
  ctx,cancel:=context.WithTimeout(r.Context(),2*time.Second); defer cancel()
- ch,err:=a.broker.Channel(); if err!=nil { writeJSON(w,503,apiError{"queue temporarily unavailable"}); return }; defer ch.Close()
- if err=ch.Confirm(false); err!=nil { writeJSON(w,503,apiError{"publisher confirmation unavailable"}); return }
- confirms:=ch.NotifyPublish(make(chan amqp.Confirmation,1))
- body,_:=json.Marshal(map[string]any{"type":in.Type,"payload":in.Payload,"accepted_at":time.Now().UTC()})
- err=ch.PublishWithContext(ctx,"",a.cfg.queue,false,false,amqp.Publishing{ContentType:"application/json",DeliveryMode:amqp.Persistent,Timestamp:time.Now().UTC(),Body:body})
- if err!=nil { writeJSON(w,503,apiError{"could not enqueue job"}); return }
- select { case c:=<-confirms: if !c.Ack { writeJSON(w,503,apiError{"broker rejected job"}); return }; case <-ctx.Done(): writeJSON(w,503,apiError{"queue confirmation timed out"}); return }
- writeJSON(w,202,map[string]string{"status":"accepted"})
+ body,err:=json.Marshal(map[string]any{"idempotency_key":key,"type":in.Type,"payload":in.Payload})
+ if err!=nil { writeJSON(w,500,apiError{"could not encode job"}); return }
+ tx,err:=a.db.Begin(ctx); if err!=nil { writeJSON(w,503,apiError{"job store temporarily unavailable"}); return }; defer tx.Rollback(ctx)
+ var outboxID int64
+ err=tx.QueryRow(ctx,"INSERT INTO outbox (idempotency_key,event_type,payload) VALUES ($1,'job.created',$2) ON CONFLICT (idempotency_key) DO NOTHING RETURNING id",key,body).Scan(&outboxID)
+ if err!=nil && !errors.Is(err,pgx.ErrNoRows) { writeJSON(w,503,apiError{"could not persist job request"}); return }
+ if errors.Is(err,pgx.ErrNoRows) { var existingID int64; if e:=tx.QueryRow(ctx,"SELECT id FROM outbox WHERE idempotency_key=$1",key).Scan(&existingID); e!=nil { writeJSON(w,503,apiError{"idempotency lookup failed"}); return } }
+ if err=tx.Commit(ctx); err!=nil { writeJSON(w,503,apiError{"could not commit job request"}); return }
+ writeJSON(w,202,map[string]any{"status":"accepted","idempotency_key":key})
+}
+
+func (a *application) dispatchOutbox(ctx context.Context) {
+ ticker:=time.NewTicker(250*time.Millisecond); defer ticker.Stop()
+ for {
+  select { case <-ctx.Done(): return; case <-ticker.C: }
+  tx,err:=a.db.Begin(ctx); if err!=nil { log.Printf("outbox begin: %v",err); continue }
+  var id int64; var payload []byte
+  err=tx.QueryRow(ctx,"SELECT id,payload FROM outbox WHERE published_at IS NULL AND available_at<=now() ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1").Scan(&id,&payload)
+  if errors.Is(err,pgx.ErrNoRows) { _=tx.Rollback(ctx); continue }
+  if err!=nil { _=tx.Rollback(ctx); log.Printf("outbox select: %v",err); continue }
+  ch,err:=a.broker.Channel()
+  if err==nil { err=ch.Confirm(false) }
+  if err==nil {
+   confirms:=ch.NotifyPublish(make(chan amqp.Confirmation,1))
+   err=ch.PublishWithContext(ctx,"",a.cfg.queue,false,false,amqp.Publishing{ContentType:"application/json",DeliveryMode:amqp.Persistent,Timestamp:time.Now().UTC(),Body:payload})
+   if err==nil { select { case c:=<-confirms: if !c.Ack { err=errors.New("broker rejected outbox event") }; case <-ctx.Done(): err=ctx.Err(); case <-time.After(2*time.Second): err=errors.New("publisher confirm timeout") } }
+  }
+  if ch!=nil { _=ch.Close() }
+  if err==nil { _,err=tx.Exec(ctx,"UPDATE outbox SET published_at=now(),attempts=attempts+1 WHERE id=$1",id) } else { _,_=tx.Exec(ctx,"UPDATE outbox SET attempts=attempts+1,available_at=now()+LEAST(interval '5 minutes', interval '1 second' * power(2,LEAST(attempts,8))) WHERE id=$1",id) }
+  if err!=nil { _=tx.Rollback(ctx); log.Printf("outbox publish/update: %v",err); continue }
+  if err=tx.Commit(ctx); err!=nil { log.Printf("outbox commit: %v",err) }
+ }
 }
 func (a *application) cachedJobCount(ctx context.Context) (int64, bool) {
  if !a.cacheBreaker.Allow() { return 0, false }
@@ -180,7 +213,7 @@ func (a *application) stats(w http.ResponseWriter,r *http.Request){
   return
  }
  var count int64
- if err:=a.db.QueryRow(ctx,"SELECT count(*) FROM jobs").Scan(&count); err!=nil { writeJSON(w,503,apiError{"statistics unavailable"}); return }
+ if err:=a.readDB.QueryRow(ctx,"SELECT count(*) FROM jobs").Scan(&count); err!=nil { writeJSON(w,503,apiError{"statistics unavailable"}); return }
  a.cacheJobCount(ctx,count)
  writeJSON(w,200,map[string]int64{"jobs_recorded":count,"requests_in_flight":a.inFlight.Load()})
 }
@@ -221,9 +254,9 @@ func (a *application) worker(ctx context.Context){
   deliveries,err:=ch.Consume(a.cfg.queue,"api-worker",false,false,false,false,nil)
   if err!=nil { _=ch.Close(); log.Printf("worker consume: %v",err); time.Sleep(time.Second); continue }
   for d:=range deliveries {
-   var item struct { Type string `json:"type"`; Payload json.RawMessage `json:"payload"` }
+   var item struct { IdempotencyKey string `json:"idempotency_key"`; Type string `json:"type"`; Payload json.RawMessage `json:"payload"` }
    if json.Unmarshal(d.Body,&item)!=nil { _=d.Nack(false,false); continue }
-   _,err=a.db.Exec(ctx,"INSERT INTO jobs (job_type,payload,status) VALUES ($1,$2,'processed')",item.Type,item.Payload)
+   _,err=a.db.Exec(ctx,"INSERT INTO jobs (idempotency_key,job_type,payload,status) VALUES ($1,$2,$3,'processed') ON CONFLICT (idempotency_key) DO NOTHING",item.IdempotencyKey,item.Type,item.Payload)
    if err!=nil { log.Printf("persist job: %v",err); _=d.Nack(false,true); continue }
    a.invalidateJobCountCache(ctx)
    _=d.Ack(false)
@@ -235,6 +268,7 @@ func main(){
  cfg:=loadConfig(); app,err:=newApplication(cfg); if err!=nil { log.Fatalf("startup failed: %v",err) }; defer app.close()
  ctx,stop:=signal.NotifyContext(context.Background(),os.Interrupt,syscall.SIGTERM); defer stop()
  go app.worker(ctx)
+ go app.dispatchOutbox(ctx)
  srv:=&http.Server{Addr:cfg.addr,Handler:app.routes(),ReadHeaderTimeout:5*time.Second,ReadTimeout:10*time.Second,WriteTimeout:15*time.Second,IdleTimeout:60*time.Second}
  go func(){ <-ctx.Done(); c,cancel:=context.WithTimeout(context.Background(),10*time.Second); defer cancel(); _=srv.Shutdown(c) }()
  log.Printf("API listening on %s",cfg.addr)
