@@ -11,7 +11,7 @@ A production-minded reference platform demonstrating concurrent Go services, asy
                                          |-> RabbitMQ durable queue -> worker -> PostgreSQL
                                          |-> Redis dependency / readiness check
 
-Docker Compose provides local development. Kubernetes manifests demonstrate deployment, probes and horizontal scaling. Terraform provides an AWS ECS Fargate baseline. GitHub Actions runs static checks and a container build. k6 exercises concurrent traffic.
+Docker Compose provides local development with PostgreSQL, Redis, RabbitMQ, Prometheus and Grafana. Kubernetes manifests demonstrate deployment, probes and horizontal scaling. Terraform provides an AWS ECS Fargate service and CPU target-tracking autoscaling baseline. GitHub Actions runs Go tests, race detection, static analysis, Compose validation, Terraform validation and container builds. A gated workflow publishes images to GHCR only after a successful push to main or a version tag. k6 exercises concurrent traffic.
 
 ## Engineering capabilities
 
@@ -19,7 +19,7 @@ Docker Compose provides local development. Kubernetes manifests demonstrate depl
 - Async processing: durable RabbitMQ queue, persistent messages, publisher confirms, manual acknowledgements and retry on database failure.
 - Data: PostgreSQL JSONB persistence and indexes for time/type access patterns.
 - Cache infrastructure: Redis service and readiness integration. Cache policy is intentionally not fabricated where no endpoint currently needs cached data.
-- Observability: Prometheus request counters, latency histograms, in-flight request statistics, health and readiness endpoints.
+- Observability: Prometheus request counters, latency histograms, in-flight gauge, health/readiness endpoints, and a provisioned Grafana operations dashboard.
 - Orchestration: non-root container, Kubernetes resource requests/limits, startup/readiness/liveness probes and HPA.
 - IaC: Terraform AWS ECS cluster/task definition and CloudWatch log group baseline.
 - Delivery: GitHub Actions CI and k6 load-test scenario.
@@ -35,6 +35,8 @@ Check health and metrics:
     curl -i http://localhost:8080/healthz
     curl -i http://localhost:8080/readyz
     curl -s http://localhost:8080/metrics
+    # Prometheus: http://localhost:9090
+    # Grafana:    http://localhost:3000
 
 Submit a background job:
 
@@ -61,7 +63,7 @@ Review and adapt infra/k8s. Create the ergin-api-secrets Secret out-of-band with
 
 ## AWS / Terraform
 
-See infra/terraform/README.md. Terraform is an infrastructure baseline, not a complete internet-facing production network. Add VPC/subnets, load balancer/TLS, ECS service autoscaling, least-privilege IAM, Secrets Manager, managed PostgreSQL/Redis/broker, backups, alarms and remote state before production use. No cloud resource is created by repository CI.
+See infra/terraform/README.md. Terraform is an infrastructure baseline, not a complete internet-facing production network. The included service expects pre-existing private subnets and security groups. Add VPC/subnets, load balancer/TLS, ECS service autoscaling, least-privilege IAM, Secrets Manager, managed PostgreSQL/Redis/broker, backups, alarms and remote state before production use. No cloud resource is created by repository CI.
 
 ## Security and operational boundaries
 
@@ -69,7 +71,7 @@ See infra/terraform/README.md. Terraform is an infrastructure baseline, not a co
 - Rotate demo credentials before any shared deployment.
 - Use TLS in transit and encryption at rest.
 - Add authentication/authorization, tenant isolation, idempotency keys, dead-letter handling, schema migration automation and audit logging before public exposure.
-- Add distributed tracing, SLO alerting, dependency/container/IaC security scans before production release.
+- Add OpenTelemetry distributed tracing, SLO alerting, dependency/container/IaC security scans before production release.
 - Choose and add an explicit project license before accepting external contributions or redistributing the project.
 
 ## Next engineering increments
