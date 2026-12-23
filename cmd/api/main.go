@@ -22,6 +22,14 @@ import (
  "github.com/prometheus/client_golang/prometheus/promhttp"
  "github.com/redis/go-redis/v9"
  "golang.org/x/time/rate"
+ "go.opentelemetry.io/otel"
+ "go.opentelemetry.io/otel/attribute"
+ "go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+ "go.opentelemetry.io/otel/propagation"
+ sdktrace "go.opentelemetry.io/otel/sdk/trace"
+ "go.opentelemetry.io/otel/sdk/resource"
+ "go.opentelemetry.io/otel/semconv/v1.26.0"
+ "go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
  amqp "github.com/rabbitmq/amqp091-go"
 )
 
@@ -122,7 +130,7 @@ func (a *application) routes() http.Handler {
  mux.Handle("GET /metrics",promhttp.Handler())
  mux.HandleFunc("POST /v1/jobs",a.submitJob)
  mux.HandleFunc("GET /v1/stats",a.stats)
- return a.middleware(mux)
+ return a.middleware(otelhttp.NewHandler(mux,"http.server"))
 }
 func (a *application) ready(w http.ResponseWriter,r *http.Request){
  ctx,cancel:=context.WithTimeout(r.Context(),1500*time.Millisecond); defer cancel()
@@ -277,9 +285,27 @@ func (a *application) worker(ctx context.Context){
   _=ch.Close()
  }
 }
+func initTracing(ctx context.Context) (func(context.Context) error,error) {
+ endpoint:=os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+ if endpoint=="" { endpoint="http://localhost:4318" }
+ exporter,err:=otlptracehttp.New(ctx,otlptracehttp.WithEndpointURL(endpoint))
+ if err!=nil { return nil,fmt.Errorf("create OTLP trace exporter: %w",err) }
+ res,err:=resource.New(ctx,resource.WithAttributes(semconv.ServiceName("ergin-project-channel"),attribute.String("deployment.environment",env("APP_ENV","development"))))
+ if err!=nil { return nil,fmt.Errorf("create trace resource: %w",err) }
+ provider:=sdktrace.NewTracerProvider(sdktrace.WithBatcher(exporter),sdktrace.WithResource(res))
+ otel.SetTracerProvider(provider)
+ otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{},propagation.Baggage{}))
+ return provider.Shutdown,nil
+}
+
 func main(){
+ startupCtx,startupCancel:=context.WithTimeout(context.Background(),5*time.Second)
+ shutdownTracing,traceErr:=initTracing(startupCtx)
+ startupCancel()
+ if traceErr!=nil { log.Fatalf("tracing startup failed: %v",traceErr) }
  cfg:=loadConfig(); app,err:=newApplication(cfg); if err!=nil { log.Fatalf("startup failed: %v",err) }; defer app.close()
  ctx,stop:=signal.NotifyContext(context.Background(),os.Interrupt,syscall.SIGTERM); defer stop()
+ defer func(){ shutdownCtx,cancel:=context.WithTimeout(context.Background(),5*time.Second); defer cancel(); if err:=shutdownTracing(shutdownCtx); err!=nil { log.Printf("tracing shutdown: %v",err) } }()
  go app.worker(ctx)
  go app.dispatchOutbox(ctx)
  srv:=&http.Server{Addr:cfg.addr,Handler:app.routes(),ReadHeaderTimeout:5*time.Second,ReadTimeout:10*time.Second,WriteTimeout:15*time.Second,IdleTimeout:60*time.Second}
