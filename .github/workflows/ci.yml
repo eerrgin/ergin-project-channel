@@ -1,0 +1,116 @@
+name: backend-ci
+on:
+  push:
+    branches: [main, "feat/**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: "Deployed API base URL for an explicit k6 run"
+        required: false
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Go tests and container build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.mod
+      - name: Resolve and verify pinned Go modules
+        run: |
+          go mod tidy
+          go mod verify
+      - name: Format Go source
+        run: gofmt -w ./cmd
+      - name: Static analysis
+        run: go vet ./...
+      - name: Unit tests
+        run: go test -race -cover ./...
+      - uses: docker/setup-buildx-action@v3
+      - name: Validate Docker Compose configuration
+        run: docker compose config --quiet
+      - name: Build container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: ergin-project-channel:ci
+
+  publish:
+    name: Publish immutable container tags to GHCR
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Generate image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/eerrgin/ergin-project-channel
+          tags: |
+            type=sha,format=long
+            type=ref,event=tag
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+      - name: Build and publish
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  infrastructure:
+    name: Terraform validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+      - name: Format Terraform
+        run: terraform fmt -recursive infra/terraform
+      - name: Initialize providers without remote state
+        run: terraform -chdir=infra/terraform init -backend=false -input=false
+      - name: Show generated provider lockfile
+        run: cat infra/terraform/.terraform.lock.hcl
+      - name: Validate Terraform configuration
+        run: terraform -chdir=infra/terraform validate
+
+  load-test:
+    name: Optional k6 load test against an explicitly supplied environment
+    if: github.event_name == 'workflow_dispatch' && inputs.base_url != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run k6 profile
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/work" -w /work -e BASE_URL="${{ inputs.base_url }}" -e API_TOKEN="${{ secrets.API_TOKEN }}" grafana/k6:0.55.0 run --summary-export=load-summary.json load/k6.js
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: k6-load-test-summary
+          path: load-summary.json
+          if-no-files-found: ignore
+          retention-days: 14
