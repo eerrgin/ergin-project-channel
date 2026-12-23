@@ -7,7 +7,10 @@ terraform {
 provider "aws" { region = var.aws_region }
 resource "aws_ecs_cluster" "app" {
  name = "${var.name}-cluster"
- setting { name = "containerInsights" value = "enabled" }
+ setting {
+  name  = "containerInsights"
+  value = "enabled"
+ }
 }
 resource "aws_cloudwatch_log_group" "app" {
  name = "/ecs/${var.name}"
